@@ -20,6 +20,9 @@ MAX_MESSAGE_BYTES = 256 * 1024
 M1_MESSAGE_TYPES = frozenset(
     {
         "agent.hello",
+        "pairing.request",
+        "pairing.pending",
+        "pairing.approved",
         "session.heartbeat",
         "session.ack",
         "task.dispatch",

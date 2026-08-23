@@ -7,14 +7,19 @@ import json
 import secrets
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Protocol
 from uuid import uuid4
 
 from .database import Database
-from .errors import AUTH_FAILED, VALIDATION_FAILED, ProtocolError
+from .errors import AUTH_FAILED, DEVICE_OFFLINE, VALIDATION_FAILED, ProtocolError
 from .protocol import utc_iso, utc_now
 
 PAIRING_TTL = timedelta(minutes=5)
 MAX_FAILURES = 5
+
+
+class CredentialDeliverer(Protocol):
+    async def deliver(self, pairing_id: str, provisioned: "ProvisionedDevice") -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,8 +50,9 @@ class PendingPairing:
 
 
 class PairingService:
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, credential_deliverer: CredentialDeliverer | None = None) -> None:
         self.database = database
+        self.credential_deliverer = credential_deliverer
 
     async def create_offer(self, control_plane_url: str, certificate_fingerprint: str) -> PairingOffer:
         if not control_plane_url.startswith("wss://"):
@@ -121,8 +127,17 @@ class PairingService:
             "UPDATE pairing_sessions SET status='approved', approved_device_id=?, updated_at=? WHERE pairing_id=?",
             (device_id, now, pairing_id),
         )
+        provisioned = ProvisionedDevice(device_id, device_credential)
+        if self.credential_deliverer is not None and not await self.credential_deliverer.deliver(pairing_id, provisioned):
+            await self.database.execute("DELETE FROM devices WHERE device_id=?", (device_id,))
+            await self.database.execute(
+                "UPDATE pairing_sessions SET status='pending_approval', approved_device_id=NULL, updated_at=? WHERE pairing_id=?",
+                (utc_iso(), pairing_id),
+            )
+            await self._audit("local_operator", "pairing.delivery", pairing_id, "failed", {"reason": "pairing_session_not_connected"})
+            raise ProtocolError(DEVICE_OFFLINE, "Agent pairing connection is no longer active; wait for it to reconnect")
         await self._audit("local_operator", "pairing.approve", device_id, "approved", {"pairing_id": pairing_id})
-        return ProvisionedDevice(device_id, device_credential)
+        return provisioned
 
     async def list_pending(self) -> list[PendingPairing]:
         rows = await self.database.fetchall(

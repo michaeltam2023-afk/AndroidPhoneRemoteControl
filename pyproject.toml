@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Android LAN remote-control platform control core"
 requires-python = ">=3.12"
 dependencies = [
+  "cryptography>=43,<50",
   "PySide6>=6.8,<7",
   "qasync>=0.27,<1",
   "qrcode[pil]>=8,<9",

@@ -17,7 +17,7 @@ python -m unittest discover -s tests -v
 启动本地控制台：
 
 ```powershell
-ahrc-console --database .\data\ahrc.sqlite3
+ahrc-console --database .\data\ahrc.sqlite3 --advertise-host 192.168.1.20
 ```
 
 控制台现含两个 P1 页面：
@@ -25,18 +25,21 @@ ahrc-console --database .\data\ahrc.sqlite3
 - **设备**：异步加载、搜索和增量更新已注册设备的状态、型号、最后在线时间与配置版本。
 - **配对**：生成 5 分钟有效的二维码载荷、查看待审核 Agent 请求并确认批准或拒绝。
 
-配对页要求输入服务端证书 SHA-256 指纹。证书生成和 Agent 端的凭据接收协议仍是后续 P1 工作；批准动作当前已创建设备记录和凭据哈希，但不会替代安全的 Agent 凭据交付流程。
+首次启动会在 `data/certificates/` 生成本地 CA、WSS 服务端证书及私钥，并自动把叶证书 SHA-256 指纹填入配对二维码。请在首台设备配对前，用 `--advertise-host` 指定 PC 可被手机访问的局域网 IPv4 地址；该地址会写入证书 SAN。证书私钥不进入源码库，应仅由本机用户帐户访问。
+
+批准操作只会在发起配对请求的 Agent WSS 连接仍然存活时成功：凭据通过该条已钉扎服务器证书的 TLS 会话以 `pairing.approved` 一次性交付，控制端只持久化哈希。若连接已断开，批准会回滚，操作员需等待 Agent 重新提交配对请求。
 
 ## 已实现的安全边界
 
 - 协议 v1 的 UTF-8 JSON 信封校验，最大 256 KiB；未知版本和消息类型拒绝。
 - 五分钟、一次性且连续五次失败即失效的配对密钥。
-- 操作员审核后签发稳定 `device_id` 与一次性返回的设备凭据；控制端仅存凭据哈希。
+- PC 首次启动生成并复用本地 CA/服务端证书；二维码携带叶证书 SHA-256 指纹。
+- 操作员审核后签发稳定 `device_id` 与一次性交付的设备凭据；控制端仅存凭据哈希，且只向仍存活的已钉扎 TLS 配对会话投递。
 - TLS 1.2+ WSS 网关适配器；设备通过凭据认证后才能建立会话。
 - SQLite WAL 的异步访问封装；会话、设备状态与审计事件均写入本地库。
 
-启动网关（需由部署脚本生成并保护证书私钥）：
+独立启动网关（桌面控制台已默认内嵌网关）：
 
 ```powershell
-ahrc-gateway --cert .\secrets\server.crt --key .\secrets\server.key
+ahrc-gateway --advertise-host 192.168.1.20
 ```

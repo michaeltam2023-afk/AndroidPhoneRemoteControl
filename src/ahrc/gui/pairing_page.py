@@ -26,13 +26,13 @@ from .models import PendingPairingTableModel
 
 
 class PairingPage(QWidget):
-    def __init__(self, pairing_service: PairingService) -> None:
+    def __init__(self, pairing_service: PairingService, control_plane_url: str = "wss://127.0.0.1:8443", certificate_fingerprint: str = "") -> None:
         super().__init__()
         self.pairing_service = pairing_service
         self.pending_model = PendingPairingTableModel()
 
-        self.control_plane_url = QLineEdit("wss://127.0.0.1:8443")
-        self.certificate_fingerprint = QLineEdit()
+        self.control_plane_url = QLineEdit(control_plane_url)
+        self.certificate_fingerprint = QLineEdit(certificate_fingerprint)
         self.certificate_fingerprint.setPlaceholderText("服务端证书 SHA-256 指纹（64 位十六进制）")
         self.create_button = QPushButton("创建 5 分钟配对码")
         self.offer_text = QPlainTextEdit(readOnly=True)
