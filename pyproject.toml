@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ahrc"
+version = "0.1.0"
+description = "Android LAN remote-control platform control core"
+requires-python = ">=3.12"
+dependencies = [
+  "websockets>=14,<16",
+]
+
+[project.scripts]
+ahrc-gateway = "ahrc.gateway:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

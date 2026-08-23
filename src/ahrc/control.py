@@ -1,0 +1,95 @@
+"""Transport-neutral P1 device-session coordinator."""
+
+from __future__ import annotations
+
+import json
+import secrets
+from dataclasses import dataclass
+from uuid import uuid4
+
+from .database import Database
+from .errors import AUTH_FAILED, VALIDATION_FAILED, ProtocolError
+from .protocol import Envelope, PROTOCOL_VERSION, utc_iso
+
+
+@dataclass(frozen=True, slots=True)
+class Session:
+    session_id: str
+    device_id: str
+    remote_address: str | None
+
+
+class ControlCore:
+    def __init__(self, database: Database) -> None:
+        self.database = database
+        self._seen_message_ids: set[str] = set()
+        self._seen_message_order: list[str] = []
+
+    async def accept_hello(self, message: Envelope, remote_address: str | None) -> tuple[Session, Envelope]:
+        if message.type != "agent.hello" or message.device_id is None:
+            raise ProtocolError(AUTH_FAILED, "agent.hello requires a paired device_id")
+        device = await self.database.fetchone("SELECT device_id, credential_hash FROM devices WHERE device_id=?", (message.device_id,))
+        if device is None:
+            raise ProtocolError(AUTH_FAILED, "device is not paired")
+        credential = message.payload.get("device_credential")
+        if not isinstance(credential, str) or not secrets.compare_digest(device["credential_hash"], self._credential_hash(credential)):
+            raise ProtocolError(AUTH_FAILED, "device credential is invalid")
+        session = Session(str(uuid4()), message.device_id, remote_address)
+        now = utc_iso()
+        await self.database.execute(
+            """INSERT INTO device_sessions
+               (session_id, device_id, connected_at, remote_address, agent_version, protocol_version, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (session.session_id, session.device_id, now, remote_address, message.payload.get("agent_version"), PROTOCOL_VERSION, now, now),
+        )
+        await self.database.execute(
+            "UPDATE devices SET status='online', last_online_at=?, updated_at=? WHERE device_id=?",
+            (now, now, session.device_id),
+        )
+        await self.audit(message.request_id, "device", "session.connect", session.device_id, "accepted", {"session_id": session.session_id})
+        return session, self._ack(message, {"session_id": session.session_id})
+
+    async def receive(self, session: Session, message: Envelope) -> Envelope | None:
+        if message.message_id in self._seen_message_ids:
+            return self._ack(message, {"duplicate": True})
+        self._seen_message_ids.add(message.message_id)
+        self._seen_message_order.append(message.message_id)
+        if len(self._seen_message_order) > 10_000:
+            self._seen_message_ids.discard(self._seen_message_order.pop(0))
+        if message.device_id != session.device_id:
+            raise ProtocolError(AUTH_FAILED, "message device_id does not match session")
+        if message.type == "session.heartbeat":
+            now = utc_iso()
+            await self.database.execute(
+                "UPDATE devices SET status='online', last_online_at=?, updated_at=? WHERE device_id=?",
+                (now, now, session.device_id),
+            )
+            return self._ack(message, {"server_time": now})
+        if message.type == "inventory.report":
+            await self.audit(message.request_id, "device", "inventory.report", session.device_id, "accepted", message.payload)
+            return self._ack(message, {})
+        raise ProtocolError(VALIDATION_FAILED, f"message type {message.type} is not valid after hello in P1")
+
+    async def disconnect(self, session: Session, reason: str) -> None:
+        now = utc_iso()
+        await self.database.execute(
+            "UPDATE device_sessions SET disconnected_at=?, disconnect_reason=?, updated_at=? WHERE session_id=?",
+            (now, reason, now, session.session_id),
+        )
+        await self.database.execute("UPDATE devices SET status='offline', updated_at=? WHERE device_id=?", (now, session.device_id))
+
+    async def audit(self, request_id: str, actor: str, action: str, target: str, result: str, details: dict[str, object]) -> None:
+        await self.database.execute(
+            "INSERT INTO audit_events (event_id, request_id, actor, action, target, result, details_json, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (str(uuid4()), request_id, actor, action, target, result, json.dumps(details, ensure_ascii=False, sort_keys=True), utc_iso()),
+        )
+
+    @staticmethod
+    def _ack(message: Envelope, payload: dict[str, object]) -> Envelope:
+        return Envelope(PROTOCOL_VERSION, str(uuid4()), "session.ack", utc_iso(), message.request_id, payload, message.device_id)
+
+    @staticmethod
+    def _credential_hash(credential: str) -> str:
+        import hashlib
+
+        return hashlib.sha256(credential.encode("utf-8")).hexdigest()
