@@ -8,11 +8,15 @@ version = "0.1.0"
 description = "Android LAN remote-control platform control core"
 requires-python = ">=3.12"
 dependencies = [
+  "PySide6>=6.8,<7",
+  "qasync>=0.27,<1",
+  "qrcode[pil]>=8,<9",
   "websockets>=14,<16",
 ]
 
 [project.scripts]
 ahrc-gateway = "ahrc.gateway:main"
+ahrc-console = "ahrc.gui.app:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

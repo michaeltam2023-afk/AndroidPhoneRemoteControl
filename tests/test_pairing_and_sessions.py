@@ -10,6 +10,7 @@ from ahrc.database import Database
 from ahrc.errors import AUTH_FAILED, ProtocolError
 from ahrc.pairing import PairingService
 from ahrc.protocol import Envelope
+from ahrc.services import DeviceQueryService
 
 
 def message(message_type, device_id, request_id, payload=None):
@@ -50,6 +51,18 @@ class PairingAndSessionTests(unittest.IsolatedAsyncioTestCase):
         offer = await self.pairing.create_offer("wss://192.0.2.4:8443", "a" * 64)
         with self.assertRaisesRegex(ProtocolError, AUTH_FAILED):
             await self.pairing.submit_request(offer.pairing_id, "wrong", "key", {}, [])
+
+    async def test_pending_pairing_and_device_query_read_models(self):
+        offer = await self.pairing.create_offer("wss://192.0.2.4:8443", "a" * 64)
+        await self.pairing.submit_request(offer.pairing_id, offer.secret, "device-public-key", {"brand": "Xiaomi", "model": "Mi 8 Lite"}, ["notifications", "accessibility"])
+        pending = await self.pairing.list_pending()
+        self.assertEqual(pending[0].model, "Mi 8 Lite")
+        self.assertEqual(pending[0].capabilities, ("accessibility", "notifications"))
+        provisioned = await self.pairing.approve(offer.pairing_id, "lab-01")
+        devices = await DeviceQueryService(self.database).list_devices("lab")
+        self.assertEqual(devices[0].device_id, provisioned.device_id)
+        audit = await self.database.fetchone("SELECT action FROM audit_events WHERE action='pairing.approve'")
+        self.assertEqual(audit["action"], "pairing.approve")
 
     async def test_authenticated_hello_and_heartbeat_update_device(self):
         provisioned = await self._provision()

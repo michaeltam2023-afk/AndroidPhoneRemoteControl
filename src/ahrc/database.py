@@ -103,6 +103,13 @@ class Database:
         row = self._require_connection().execute(sql, parameters).fetchone()
         return dict(row) if row is not None else None
 
+    async def fetchall(self, sql: str, parameters: Iterable[Any] = ()) -> list[dict[str, Any]]:
+        return await self._run(self._fetchall, sql, tuple(parameters))
+
+    def _fetchall(self, sql: str, parameters: tuple[Any, ...]) -> list[dict[str, Any]]:
+        rows = self._require_connection().execute(sql, parameters).fetchall()
+        return [dict(row) for row in rows]
+
     async def _run(self, function: Any, *args: Any) -> Any:
         async with self._lock:
             return await asyncio.to_thread(function, *args)

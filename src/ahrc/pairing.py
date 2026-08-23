@@ -34,6 +34,16 @@ class ProvisionedDevice:
     device_credential: str
 
 
+@dataclass(frozen=True, slots=True)
+class PendingPairing:
+    pairing_id: str
+    expires_at: str
+    public_key_fingerprint: str
+    brand: str | None
+    model: str | None
+    capabilities: tuple[str, ...]
+
+
 class PairingService:
     def __init__(self, database: Database) -> None:
         self.database = database
@@ -51,6 +61,7 @@ class PairingService:
                VALUES (?, ?, ?, 'open', ?, ?)""",
             (pairing_id, self._secret_hash(secret), expires_at, now, now),
         )
+        await self._audit("local_operator", "pairing.create", pairing_id, "created", {"expires_at": expires_at})
         return PairingOffer(pairing_id, secret, expires_at, certificate_fingerprint, control_plane_url)
 
     async def submit_request(
@@ -89,6 +100,7 @@ class PairingService:
             "UPDATE pairing_sessions SET status='pending_approval', pending_device_json=?, updated_at=? WHERE pairing_id=?",
             (json.dumps(pending, ensure_ascii=False, sort_keys=True), utc_iso(), pairing_id),
         )
+        await self._audit("device", "pairing.request", pairing_id, "pending_approval", {"capabilities": pending["capabilities"]})
 
     async def approve(self, pairing_id: str, device_name: str | None = None) -> ProvisionedDevice:
         session = await self.database.fetchone("SELECT * FROM pairing_sessions WHERE pairing_id = ?", (pairing_id,))
@@ -109,15 +121,47 @@ class PairingService:
             "UPDATE pairing_sessions SET status='approved', approved_device_id=?, updated_at=? WHERE pairing_id=?",
             (device_id, now, pairing_id),
         )
+        await self._audit("local_operator", "pairing.approve", device_id, "approved", {"pairing_id": pairing_id})
         return ProvisionedDevice(device_id, device_credential)
+
+    async def list_pending(self) -> list[PendingPairing]:
+        rows = await self.database.fetchall(
+            """SELECT pairing_id, expires_at, pending_device_json
+               FROM pairing_sessions WHERE status='pending_approval'
+               ORDER BY updated_at ASC"""
+        )
+        result: list[PendingPairing] = []
+        for row in rows:
+            pending = json.loads(row["pending_device_json"])
+            hardware = pending.get("hardware_summary", {})
+            result.append(
+                PendingPairing(
+                    pairing_id=row["pairing_id"],
+                    expires_at=row["expires_at"],
+                    public_key_fingerprint=pending["public_key_fingerprint"],
+                    brand=hardware.get("brand"),
+                    model=hardware.get("model"),
+                    capabilities=tuple(pending.get("capabilities", [])),
+                )
+            )
+        return result
 
     async def reject(self, pairing_id: str) -> None:
         await self._reject(pairing_id, "rejected")
+        await self._audit("local_operator", "pairing.reject", pairing_id, "rejected", {})
 
     async def _reject(self, pairing_id: str, status: str) -> None:
         await self.database.execute(
             "UPDATE pairing_sessions SET status=?, updated_at=? WHERE pairing_id=? AND status NOT IN ('approved', 'rejected')",
             (status, utc_iso(), pairing_id),
+        )
+
+    async def _audit(self, actor: str, action: str, target: str, result: str, details: dict[str, object]) -> None:
+        await self.database.execute(
+            """INSERT INTO audit_events
+               (event_id, request_id, actor, action, target, result, details_json, occurred_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (str(uuid4()), str(uuid4()), actor, action, target, result, json.dumps(details, ensure_ascii=False, sort_keys=True), utc_iso()),
         )
 
     @staticmethod
