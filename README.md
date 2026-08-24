@@ -2,6 +2,8 @@
 
 当前实现为 `DEVELOPMENT_SPEC.md` 的 P1 控制端基线，包含配对、注册、WSS 会话、心跳持久化及基础 PySide6 GUI。Android Agent、库存采集和任务调度仍属于后续切片。
 
+`android-agent/` 现已包含 P0/P1 Android Agent 的初始 Kotlin 实现（配对、证书钉扎、前台 WSS 服务及重连）；具体构建与验证步骤见 [Android Agent README](android-agent/README.md)。
+
 ## 开发环境
 
 需要 Python 3.12+。创建虚拟环境后安装项目：
