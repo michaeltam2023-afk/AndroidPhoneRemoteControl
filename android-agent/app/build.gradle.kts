@@ -1,11 +1,12 @@
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
 
 android {
     namespace = "com.ahrc.agent"
-    compileSdk = 35
+    // Use the complete API 37 platform installed by Android Studio. The
+    // checked API 36 directory is incomplete (it has no android.jar).
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.ahrc.agent"
@@ -13,6 +14,11 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
 }
 

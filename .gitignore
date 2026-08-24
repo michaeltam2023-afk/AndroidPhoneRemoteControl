@@ -8,3 +8,7 @@ data/
 __pycache__/
 *.py[cod]
 *.egg-info/
+
+# Android local build state (the Gradle Wrapper itself is tracked).
+android-agent/.gradle/
+android-agent/app/build/

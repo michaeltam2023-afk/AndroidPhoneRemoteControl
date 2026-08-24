@@ -14,10 +14,10 @@
 使用 Android Studio 打开 `android-agent/`，并配置：
 
 - JDK 17；
-- Android SDK Platform 35 与 Build Tools；
+- Android SDK Platform 37（或完整的 36.1 平台）与对应 Build Tools；
 - 已连接的 API 28+ 测试设备。
 
-构建后在设备上安装 `app` 变体。首次使用时，控制端应以手机可达的地址启动：
+工程以 `compileSdk = 37` 构建、以 `targetSdk = 35` 运行，且仍保持 `minSdk = 28`（Android 9）。工程使用 AGP 9.1.1 与 Gradle 9.3.1，兼容仅安装 API 36/37 的开发环境；`targetSdk` 维持在 35，避免在 P0 阶段引入未在目标机型验证的 Android 16 行为变化。构建后在设备上安装 `app` 变体。首次使用时，控制端应以手机可达的地址启动：
 
 ```powershell
 ahrc-console --advertise-host 192.168.1.20
