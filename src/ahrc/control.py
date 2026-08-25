@@ -9,6 +9,8 @@ from uuid import uuid4
 
 from loguru import logger
 
+from .agent_logs import AgentLogService, parse_log_batch
+from .configuration import ConfigurationService, parse_config_applied, parse_config_apply_failed
 from .database import Database
 from .device_events import DeviceStateChanged, DeviceStateEvents
 from .errors import AUTH_FAILED, VALIDATION_FAILED, ProtocolError
@@ -29,10 +31,14 @@ class ControlCore:
         database: Database,
         device_events: DeviceStateEvents | None = None,
         inventory_service: InventoryService | None = None,
+        configuration_service: ConfigurationService | None = None,
+        agent_log_service: AgentLogService | None = None,
     ) -> None:
         self.database = database
         self.device_events = device_events or DeviceStateEvents()
         self.inventory_service = inventory_service or InventoryService(database)
+        self.configuration_service = configuration_service or ConfigurationService(database)
+        self.agent_log_service = agent_log_service or AgentLogService(database)
         self._seen_message_ids: set[str] = set()
         self._seen_message_order: list[str] = []
 
@@ -131,6 +137,51 @@ class ControlCore:
             logger.info("inventory report accepted: device_id={}, request_id={}, snapshot_id={}", session.device_id, message.request_id, stored.snapshot_id)
             self._publish_device_state(session.device_id, device["status"], device["status"], device["last_online_at"], "inventory_updated")
             return self._ack(message, {"snapshot_id": stored.snapshot_id, "content_hash": stored.content_hash})
+        if message.type == "config.applied":
+            receipt = parse_config_applied(message.payload)
+            await self.configuration_service.record_applied(session.device_id, message.request_id, receipt)
+            await self.audit(
+                message.request_id,
+                "device",
+                "config.applied",
+                session.device_id,
+                "accepted",
+                {"config_id": receipt.config_id, "version": receipt.version, "already_applied": receipt.already_applied},
+            )
+            self._publish_device_state(session.device_id, device["status"], device["status"], device["last_online_at"], "config_updated")
+            return self._ack(message, {"config_id": receipt.config_id, "version": receipt.version})
+        if message.type == "config.apply.failed":
+            receipt = parse_config_apply_failed(message.payload)
+            await self.configuration_service.record_failed(session.device_id, message.request_id, receipt)
+            await self.audit(
+                message.request_id,
+                "device",
+                "config.apply.failed",
+                session.device_id,
+                "failed",
+                {"config_id": receipt.config_id, "version": receipt.version, "code": receipt.error_code},
+            )
+            self._publish_device_state(session.device_id, device["status"], device["status"], device["last_online_at"], "config_updated")
+            return self._ack(message, {"config_id": receipt.config_id, "version": receipt.version})
+        if message.type == "log.batch":
+            entries = parse_log_batch(message.payload)
+            stored = await self.agent_log_service.ingest(session.device_id, entries)
+            await self.audit(
+                message.request_id,
+                "device",
+                "log.batch",
+                session.device_id,
+                "accepted",
+                {"accepted": stored.accepted, "duplicates": stored.duplicates},
+            )
+            logger.debug(
+                "agent log batch accepted: device_id={}, request_id={}, accepted={}, duplicates={}",
+                session.device_id,
+                message.request_id,
+                stored.accepted,
+                stored.duplicates,
+            )
+            return self._ack(message, {"accepted": stored.accepted, "duplicates": stored.duplicates})
         raise ProtocolError(VALIDATION_FAILED, f"message type {message.type} is not valid after hello in P1")
 
     async def disconnect(self, session: Session, reason: str) -> None:

@@ -94,10 +94,58 @@ CREATE TABLE IF NOT EXISTS installed_apps (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (device_id, package_name)
 );
+CREATE TABLE IF NOT EXISTS configs (
+    config_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    issued_at TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (config_id, version)
+);
+CREATE TABLE IF NOT EXISTS device_config_receipts (
+    device_id TEXT NOT NULL REFERENCES devices(device_id),
+    config_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    request_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    issued_at TEXT NOT NULL,
+    sent_at TEXT NULL,
+    applied_at TEXT NULL,
+    error_code TEXT NULL,
+    error_message TEXT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (device_id, config_id, version),
+    FOREIGN KEY (config_id, version) REFERENCES configs(config_id, version)
+);
+CREATE TABLE IF NOT EXISTS agent_log_events (
+    event_id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL REFERENCES devices(device_id),
+    occurred_at TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    level TEXT NOT NULL,
+    component TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    task_id TEXT NULL,
+    event_code TEXT NOT NULL,
+    message TEXT NOT NULL,
+    details_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_device_sessions_device ON device_sessions(device_id, connected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_request ON audit_events(request_id, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_device_snapshots_device ON device_snapshots(device_id, collected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_installed_apps_device ON installed_apps(device_id, is_present, package_name);
+CREATE INDEX IF NOT EXISTS idx_device_config_receipts_device ON device_config_receipts(device_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_device_config_receipts_request ON device_config_receipts(request_id);
+CREATE INDEX IF NOT EXISTS idx_agent_log_events_device_time ON agent_log_events(device_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_log_events_request ON agent_log_events(request_id, occurred_at DESC);
 """
 
 T = TypeVar("T")

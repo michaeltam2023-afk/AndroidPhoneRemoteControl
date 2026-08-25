@@ -27,8 +27,9 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
-import java.time.Duration
 import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
 import kotlin.random.Random
@@ -39,12 +40,18 @@ class ConnectionService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: NetworkCallback? = null
     private val serviceStartedAt = Instant.now()
+    private val configurationStore by lazy { ConfigurationStore(this) }
+    private val agentLogBuffer by lazy { AgentLogBuffer(this) }
+    private val pendingLogAcknowledgements = ConcurrentHashMap<String, Set<String>>()
 
     @Volatile
     private var activeWebSocket: WebSocket? = null
 
     @Volatile
     private var activeCloseSignal: CompletableDeferred<Unit>? = null
+
+    @Volatile
+    private var activeProfile: AgentProfile? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -60,6 +67,7 @@ class ConnectionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, connectionNotification("正在连接"))
+        recordAgentLog("INFO", "connection", "SERVICE_STARTED", "Connection service started")
         connectionJob?.cancel()
         connectionJob = serviceScope.launch {
             val profile = SecureSessionStore(this@ConnectionService).load() ?: run {
@@ -87,6 +95,13 @@ class ConnectionService : Service() {
             updateNotification("正在连接")
             maintainConnection(profile)
             attempt += 1
+            recordAgentLog(
+                "INFO",
+                "connection",
+                "SESSION_RECONNECT_SCHEDULED",
+                "Control-plane reconnect has been scheduled",
+                details = JSONObject().put("attempt", attempt),
+            )
             updateNotification("正在重连")
             delay(backoffMillis(attempt))
         }
@@ -109,6 +124,8 @@ class ConnectionService : Service() {
         val websocket = client.newWebSocket(Request.Builder().url(profile.controlPlaneUrl).build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 updateNotification("已连接")
+                pendingLogAcknowledgements.clear()
+                recordAgentLog("INFO", "connection", "SESSION_OPENED", "Connected to the control plane")
                 webSocket.send(
                     envelope(
                         "agent.hello",
@@ -121,8 +138,15 @@ class ConnectionService : Service() {
                     ),
                 )
                 serviceScope.launch {
+                    flushLogs(webSocket, profile, closed)
                     while (closed.isActive) {
-                        delay(30_000)
+                        delay(LOG_UPLOAD_INTERVAL_MILLIS)
+                        if (closed.isActive) flushLogs(webSocket, profile, closed)
+                    }
+                }
+                serviceScope.launch {
+                    while (closed.isActive) {
+                        delay(configurationStore.heartbeatSeconds() * 1_000L)
                         if (!webSocket.send(envelope("session.heartbeat", JSONObject(), profile.deviceId))) {
                             closed.complete(Unit)
                         }
@@ -131,7 +155,7 @@ class ConnectionService : Service() {
                 serviceScope.launch {
                     sendInventoryReport(webSocket, profile, includeApps = true, closed = closed)
                     while (closed.isActive) {
-                        delay(Duration.ofHours(24).toMillis())
+                        delay(configurationStore.inventoryIntervalHours() * 60L * 60L * 1_000L)
                         if (closed.isActive) sendInventoryReport(webSocket, profile, includeApps = true, closed = closed)
                     }
                 }
@@ -143,6 +167,10 @@ class ConnectionService : Service() {
                     return
                 }
                 when (message.optString("type")) {
+                    "session.ack" -> {
+                        val acknowledged = pendingLogAcknowledgements.remove(message.optString("request_id"))
+                        if (acknowledged != null) agentLogBuffer.acknowledge(acknowledged)
+                    }
                     "inventory.collect" -> {
                         val requestId = message.optString("request_id")
                         if (requestId.isBlank()) return
@@ -155,6 +183,14 @@ class ConnectionService : Service() {
                             sendInventoryReport(webSocket, profile, includeApps, requestId, closed)
                         }
                     }
+                    "config.apply" -> {
+                        val requestId = message.optString("request_id")
+                        if (requestId.isBlank()) return
+                        val payload = message.optJSONObject("payload") ?: JSONObject()
+                        serviceScope.launch {
+                            applyConfiguration(webSocket, profile, requestId, payload, closed)
+                        }
+                    }
                     "error" -> closed.complete(Unit)
                 }
             }
@@ -164,16 +200,27 @@ class ConnectionService : Service() {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                recordAgentLog(
+                    "WARNING",
+                    "connection",
+                    "SESSION_TRANSPORT_FAILED",
+                    "Control-plane transport failed",
+                    details = JSONObject().put("exception_type", t.javaClass.simpleName),
+                )
                 closed.complete(Unit)
             }
         })
         activeWebSocket = websocket
         activeCloseSignal = closed
+        activeProfile = profile
         try {
             closed.await()
         } finally {
             if (activeWebSocket === websocket) activeWebSocket = null
-            if (activeCloseSignal === closed) activeCloseSignal = null
+            if (activeCloseSignal === closed) {
+                activeCloseSignal = null
+                activeProfile = null
+            }
             websocket.cancel()
             client.dispatcher.executorService.shutdown()
         }
@@ -192,11 +239,129 @@ class ConnectionService : Service() {
         requestId: String = java.util.UUID.randomUUID().toString(),
         closed: CompletableDeferred<Unit>,
     ) {
+        recordAgentLog(
+            "INFO",
+            "inventory",
+            "INVENTORY_COLLECTION_STARTED",
+            "Inventory collection started",
+            requestId,
+            JSONObject().put("include_apps", includeApps),
+        )
         val report = runCatching { InventoryCollector(this, serviceStartedAt).collect(includeApps) }.getOrElse { error ->
             Log.e(TAG, "Inventory collection failed", error)
+            recordAgentLog(
+                "ERROR",
+                "inventory",
+                "INVENTORY_COLLECTION_FAILED",
+                "Inventory collection failed",
+                requestId,
+                JSONObject().put("exception_type", error.javaClass.simpleName),
+            )
+            flushLogsWhenThresholdReached(webSocket, profile, closed)
             return
         }
-        if (!webSocket.send(envelope("inventory.report", report, profile.deviceId, requestId))) {
+        if (webSocket.send(envelope("inventory.report", report, profile.deviceId, requestId))) {
+            recordAgentLog(
+                "INFO",
+                "inventory",
+                "INVENTORY_REPORT_SENT",
+                "Inventory report sent to the control plane",
+                requestId,
+                JSONObject().put("include_apps", includeApps),
+            )
+            flushLogsWhenThresholdReached(webSocket, profile, closed)
+        } else {
+            recordAgentLog("WARNING", "inventory", "INVENTORY_REPORT_SEND_FAILED", "Inventory report could not be sent", requestId)
+            closed.complete(Unit)
+        }
+    }
+
+    private fun applyConfiguration(
+        webSocket: WebSocket,
+        profile: AgentProfile,
+        requestId: String,
+        payload: JSONObject,
+        closed: CompletableDeferred<Unit>,
+    ) {
+        val outcome = runCatching { configurationStore.apply(parseConfigApply(payload)) }
+        outcome.onSuccess { applied ->
+            val receipt = JSONObject().apply {
+                put("config_id", applied.configuration.configId)
+                put("version", applied.configuration.version)
+                put("payload_sha256", applied.configuration.payloadSha256)
+                put("applied_at", Instant.now().toString())
+                if (applied.alreadyApplied) put("already_applied", true)
+            }
+            if (!webSocket.send(envelope("config.applied", receipt, profile.deviceId, requestId))) {
+                recordAgentLog("WARNING", "configuration", "CONFIG_RECEIPT_SEND_FAILED", "Configuration receipt could not be sent", requestId)
+                closed.complete(Unit)
+                return
+            }
+            recordAgentLog(
+                "INFO",
+                "configuration",
+                "CONFIG_APPLIED",
+                "Configuration was applied",
+                requestId,
+                JSONObject().put("config_id", applied.configuration.configId).put("version", applied.configuration.version),
+            )
+            // Configuration changes are an inventory trigger in M1 so the PC
+            // immediately sees the active Agent settings with the new receipt.
+            if (closed.isActive) sendInventoryReport(webSocket, profile, includeApps = true, closed = closed)
+        }.onFailure { error ->
+            val failure = JSONObject().apply {
+                put("config_id", payload.optString("config_id"))
+                put("version", payload.optInt("version", -1))
+                put("payload_sha256", payload.optString("payload_sha256"))
+                put("error_code", (error as? ConfigApplyException)?.code ?: "INTERNAL_ERROR")
+                put("error_message", error.message ?: "configuration could not be applied")
+                put("failed_at", Instant.now().toString())
+            }
+            Log.w(TAG, "Configuration application failed", error)
+            recordAgentLog(
+                "WARNING",
+                "configuration",
+                "CONFIG_APPLY_FAILED",
+                "Configuration application failed",
+                requestId,
+                JSONObject().put("error_code", (error as? ConfigApplyException)?.code ?: "INTERNAL_ERROR"),
+            )
+            if (!webSocket.send(envelope("config.apply.failed", failure, profile.deviceId, requestId))) {
+                closed.complete(Unit)
+            }
+            flushLogsWhenThresholdReached(webSocket, profile, closed)
+        }
+    }
+
+    private fun recordAgentLog(
+        level: String,
+        component: String,
+        eventCode: String,
+        message: String,
+        requestId: String = UUID.randomUUID().toString(),
+        details: JSONObject = JSONObject(),
+    ) {
+        val thresholdReached = agentLogBuffer.append(level, component, eventCode, message, configurationStore.logLevel(), requestId, details)
+        if (thresholdReached) {
+            val webSocket = activeWebSocket
+            val profile = activeProfile
+            val closed = activeCloseSignal
+            if (webSocket != null && profile != null && closed != null && closed.isActive) {
+                serviceScope.launch { flushLogs(webSocket, profile, closed) }
+            }
+        }
+    }
+
+    private fun flushLogsWhenThresholdReached(webSocket: WebSocket, profile: AgentProfile, closed: CompletableDeferred<Unit>) {
+        if (agentLogBuffer.pendingByteCount() >= LOG_UPLOAD_THRESHOLD_BYTES) flushLogs(webSocket, profile, closed)
+    }
+
+    private fun flushLogs(webSocket: WebSocket, profile: AgentProfile, closed: CompletableDeferred<Unit>) {
+        val batch = agentLogBuffer.nextBatch() ?: return
+        val requestId = UUID.randomUUID().toString()
+        pendingLogAcknowledgements[requestId] = batch.eventIds
+        if (!webSocket.send(envelope("log.batch", JSONObject().put("entries", batch.entries), profile.deviceId, requestId))) {
+            pendingLogAcknowledgements.remove(requestId)
             closed.complete(Unit)
         }
     }
@@ -233,6 +398,8 @@ class ConnectionService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val TAG = "AhrcConnection"
         private val BACKOFF_SECONDS = longArrayOf(1, 2, 4, 8, 16, 30, 60)
+        private const val LOG_UPLOAD_INTERVAL_MILLIS = 5_000L
+        private const val LOG_UPLOAD_THRESHOLD_BYTES = 64 * 1024
 
         fun start(context: Context) {
             val intent = Intent(context, ConnectionService::class.java)

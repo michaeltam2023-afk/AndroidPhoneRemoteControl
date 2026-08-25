@@ -9,11 +9,13 @@ import ssl
 import tomllib
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from loguru import logger
 from websockets.exceptions import ConnectionClosed
 
 from .certificates import CertificateStore
+from .configuration import AgentConfiguration
 from .control import ControlCore, Session
 from .database import Database
 from .device_events import DeviceStateEvents
@@ -152,6 +154,36 @@ class WebSocketGateway:
             return None
         logger.info("inventory collection requested: device_id={}, request_id={}, include_apps={}", device_id, request_id, include_apps)
         return request_id
+
+    async def send_configuration(self, device_id: str, configuration: AgentConfiguration, request_id: str) -> bool:
+        """Send a staged versioned configuration to an authenticated device."""
+        active = self._active_sessions.get(device_id)
+        if active is None:
+            return False
+        session, websocket = active
+        message = Envelope(
+            protocol_version=PROTOCOL_VERSION,
+            message_id=str(uuid4()),
+            type="config.apply",
+            sent_at=utc_iso(),
+            request_id=request_id,
+            payload=configuration.as_payload(),
+            device_id=device_id,
+        )
+        try:
+            await websocket.send(message.to_json())
+        except ConnectionClosed:
+            if self._active_sessions.get(device_id, (None, None))[0] == session:
+                self._active_sessions.pop(device_id, None)
+            return False
+        logger.info(
+            "configuration sent: device_id={}, config_id={}, version={}, request_id={}",
+            device_id,
+            configuration.config_id,
+            configuration.version,
+            request_id,
+        )
+        return True
 
     async def serve(self, host: str, port: int, tls_context: ssl.SSLContext, stop_event: asyncio.Event | None = None) -> None:
         try:

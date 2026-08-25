@@ -1,6 +1,6 @@
 # AHRC — Android 设备群控平台
 
-当前实现为 `DEVELOPMENT_SPEC.md` 的 P1 控制端基线，包含配对、注册、WSS 会话、心跳持久化及基础 PySide6 GUI。Android Agent、库存采集和任务调度仍属于后续切片。
+当前实现覆盖 P1 基线与 P2-A/P2-B/P2-C：配对、注册、WSS 会话、设备清单采集、版本化配置下发/回执、结构化日志上报及基础 PySide6 GUI。任务调度和 APK 管理仍属于后续切片。
 
 `android-agent/` 现已包含 P0/P1 Android Agent 的初始 Kotlin 实现（配对、证书钉扎、前台 WSS 服务及重连）；具体构建与验证步骤见 [Android Agent README](android-agent/README.md)。
 
@@ -22,10 +22,14 @@ python -m unittest discover -s tests -v
 ahrc-console --database .\data\ahrc.sqlite3 --advertise-host 192.168.1.20
 ```
 
-控制台现含两个 P1 页面：
+控制台现含以下页面：
 
 - **设备**：异步加载、搜索和增量更新已注册设备的状态、型号、最后在线时间与配置版本。
 - **配对**：生成 5 分钟有效的二维码载荷、查看待审核 Agent 请求并确认批准或拒绝。
+- **配置**：编辑受校验的 JSON 配置、向在线设备下发并查看成功或结构化失败回执。
+- **设备日志**：按设备和级别查询 Agent 上报的结构化日志，并查看请求链路与安全详情。
+
+设备页可请求立即采集并查看最新硬件、系统、网络、Agent 快照及应用变更；协议分别见 [P2-A](docs/P2-A_INVENTORY_PROTOCOL.md)、[P2-B](docs/P2-B_CONFIGURATION_PROTOCOL.md) 与 [P2-C](docs/P2-C_LOG_PROTOCOL.md)。
 
 首次启动会在 `data/certificates/` 生成本地 CA、WSS 服务端证书及私钥，并自动把叶证书 SHA-256 指纹填入配对二维码。请在首台设备配对前，用 `--advertise-host` 指定 PC 可被手机访问的局域网 IPv4 地址；该地址会写入证书 SAN。证书私钥不进入源码库，应仅由本机用户帐户访问。
 
@@ -48,7 +52,7 @@ ahrc-gateway --advertise-host 192.168.1.20
 
 ## 日志
 
-桌面控制台底部会显示最近 300 行日志，可使用“清空日志”按钮清除当前显示；日志始终写入本地文件。默认使用 `DEBUG` 级别，文件路径为 `data/logs/ahrc.log`，单个文件达到 10 MB 时自动轮换，并保留 14 天。
+桌面控制台底部会显示最近 300 行本机日志，可使用“清空日志”按钮清除当前显示；日志始终写入本地文件。Agent 日志独立持久化在 SQLite，可在“设备日志”页查询。默认使用 `DEBUG` 级别，文件路径为 `data/logs/ahrc.log`，单个文件达到 10 MB 时自动轮换，并保留 14 天。
 
 将 [ahrc.toml.example](ahrc.toml.example) 复制为 `data/ahrc.toml` 后，可分别设置界面和文件的最小输出级别：
 

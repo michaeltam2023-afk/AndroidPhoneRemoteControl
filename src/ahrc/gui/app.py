@@ -15,7 +15,9 @@ from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QMainWindow, QSplitter, QTabWidget, QVBoxLayout, QWidget
 from qasync import QEventLoop
 
+from ..agent_logs import AgentLogService
 from ..certificates import CertificateStore
+from ..configuration import ConfigurationService
 from ..control import ControlCore
 from ..database import Database
 from ..device_events import DeviceStateEvents
@@ -26,6 +28,8 @@ from ..pairing import PairingService
 from ..provisioning import ProvisioningBroker
 from ..services import DeviceQueryService
 from .device_page import DevicePage
+from .agent_log_page import AgentLogPage
+from .configuration_page import ConfigurationPage
 from .log_panel import LogPanel
 from .pairing_page import PairingPage
 
@@ -41,6 +45,8 @@ class MainWindow(QMainWindow):
         on_shutdown_requested: Callable[[], None] | None = None,
         device_events: DeviceStateEvents | None = None,
         inventory_service: InventoryService | None = None,
+        configuration_service: ConfigurationService | None = None,
+        agent_log_service: AgentLogService | None = None,
     ) -> None:
         super().__init__()
         self._on_shutdown_requested = on_shutdown_requested
@@ -57,8 +63,20 @@ class MainWindow(QMainWindow):
             active_device_events,
         )
         self.pairing_page = PairingPage(active_pairing_service, control_plane_url, certificate_fingerprint)
+        self.configuration_page = ConfigurationPage(
+            DeviceQueryService(database),
+            configuration_service or ConfigurationService(database),
+            active_device_events,
+        )
+        self.agent_log_page = AgentLogPage(
+            DeviceQueryService(database),
+            agent_log_service or AgentLogService(database),
+            active_device_events,
+        )
         tabs.addTab(self.device_page, "设备")
         tabs.addTab(self.pairing_page, "配对")
+        tabs.addTab(self.configuration_page, "配置")
+        tabs.addTab(self.agent_log_page, "设备日志")
         self.log_panel = LogPanel()
         self._ui_log_sink_id = add_ui_log_sink(logging_config, self.log_panel.write)
         splitter = QSplitter(Qt.Orientation.Vertical)
@@ -101,11 +119,14 @@ async def run(
     device_events = DeviceStateEvents()
     pairing_service = PairingService(database, provisioning_broker, device_events)
     inventory_service = InventoryService(database)
-    control_core = ControlCore(database, device_events, inventory_service)
+    configuration_service = ConfigurationService(database)
+    agent_log_service = AgentLogService(database)
+    control_core = ControlCore(database, device_events, inventory_service, configuration_service, agent_log_service)
     await control_core.reconcile_after_gateway_restart()
     gateway_stop = asyncio.Event()
     gateway = WebSocketGateway(control_core, pairing_service, provisioning_broker)
     inventory_service.set_collection_sender(gateway.request_inventory)
+    configuration_service.set_sender(gateway.send_configuration)
     gateway_task = asyncio.create_task(
         gateway.serve(
             bind_host, port, _build_tls_context(certificate.server_certificate_path, certificate.server_private_key_path), gateway_stop
@@ -121,10 +142,14 @@ async def run(
         on_shutdown_requested=stopped.set,
         device_events=device_events,
         inventory_service=inventory_service,
+        configuration_service=configuration_service,
+        agent_log_service=agent_log_service,
     )
     window.show()
     await window.device_page.refresh()
     await window.pairing_page.refresh_pending()
+    await window.configuration_page.refresh()
+    await window.agent_log_page.refresh()
     try:
         await stopped.wait()
     finally:
