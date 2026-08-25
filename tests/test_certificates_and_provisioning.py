@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import socket
 import ssl
 import tempfile
@@ -10,7 +11,7 @@ from uuid import uuid4
 from ahrc.certificates import CertificateStore
 from ahrc.database import Database
 from ahrc.errors import DEVICE_OFFLINE, ProtocolError
-from ahrc.gateway import WebSocketGateway, _build_tls_context
+from ahrc.gateway import WebSocketGateway, _AbortedHandshakeFilter, _build_tls_context
 from ahrc.pairing import PairingService
 from ahrc.provisioning import ProvisioningBroker
 from ahrc.protocol import Envelope
@@ -26,6 +27,16 @@ class CertificateTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(first.server_private_key_path.is_file())
             self.assertEqual(len(first.server_fingerprint), 64)
             self.assertEqual(first.server_fingerprint, second.server_fingerprint)
+
+    def test_aborted_handshake_is_not_reported_as_a_gateway_error(self):
+        error = EOFError("connection closed while reading HTTP request line")
+        record = logging.LogRecord("test", logging.ERROR, __file__, 1, "opening handshake failed", (), (type(error), error, None))
+        self.assertFalse(_AbortedHandshakeFilter().filter(record))
+
+    def test_malformed_handshake_is_still_reported(self):
+        error = ValueError("bad request")
+        record = logging.LogRecord("test", logging.ERROR, __file__, 1, "opening handshake failed", (), (type(error), error, None))
+        self.assertTrue(_AbortedHandshakeFilter().filter(record))
 
 
 class ProvisioningTests(unittest.IsolatedAsyncioTestCase):

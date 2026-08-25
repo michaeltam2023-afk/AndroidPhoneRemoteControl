@@ -6,6 +6,9 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.ConnectivityManager.NetworkCallback
+import android.net.Network
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -23,11 +26,32 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 class ConnectionService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var connectionJob: Job? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: NetworkCallback? = null
+
+    @Volatile
+    private var activeWebSocket: WebSocket? = null
+
+    @Volatile
+    private var activeCloseSignal: CompletableDeferred<Unit>? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        connectivityManager = getSystemService(ConnectivityManager::class.java)
+        networkCallback = object : NetworkCallback() {
+            override fun onAvailable(network: Network) = requestReconnect()
+
+            override fun onLost(network: Network) = requestReconnect()
+        }.also { callback ->
+            connectivityManager?.registerDefaultNetworkCallback(callback)
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, connectionNotification("正在连接"))
@@ -44,6 +68,9 @@ class ConnectionService : Service() {
 
     override fun onDestroy() {
         connectionJob?.cancel()
+        requestReconnect()
+        networkCallback?.let { callback -> connectivityManager?.unregisterNetworkCallback(callback) }
+        networkCallback = null
         super.onDestroy()
     }
 
@@ -63,7 +90,12 @@ class ConnectionService : Service() {
     private suspend fun maintainConnection(profile: AgentProfile) {
         val (sslContext, trustManager) = pinnedSslContext(profile.certificateFingerprint)
         val closed = CompletableDeferred<Unit>()
-        val client = OkHttpClient.Builder().sslSocketFactory(sslContext.socketFactory, trustManager).build()
+        val client = OkHttpClient.Builder()
+            .sslSocketFactory(sslContext.socketFactory, trustManager)
+            // A TCP socket can survive a Wi-Fi transition without reporting an
+            // error. WebSocket pings bound the time spent on that stale route.
+            .pingInterval(15, TimeUnit.SECONDS)
+            .build()
         val websocket = client.newWebSocket(Request.Builder().url(profile.controlPlaneUrl).build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 updateNotification("已连接")
@@ -81,7 +113,9 @@ class ConnectionService : Service() {
                 serviceScope.launch {
                     while (closed.isActive) {
                         delay(30_000)
-                        webSocket.send(envelope("session.heartbeat", JSONObject(), profile.deviceId))
+                        if (!webSocket.send(envelope("session.heartbeat", JSONObject(), profile.deviceId))) {
+                            closed.complete(Unit)
+                        }
                     }
                 }
             }
@@ -99,12 +133,22 @@ class ConnectionService : Service() {
                 closed.complete(Unit)
             }
         })
+        activeWebSocket = websocket
+        activeCloseSignal = closed
         try {
             closed.await()
         } finally {
+            if (activeWebSocket === websocket) activeWebSocket = null
+            if (activeCloseSignal === closed) activeCloseSignal = null
             websocket.cancel()
             client.dispatcher.executorService.shutdown()
         }
+    }
+
+    /** Ends the current socket so the reconnect loop immediately opens a fresh route. */
+    private fun requestReconnect() {
+        activeCloseSignal?.complete(Unit)
+        activeWebSocket?.cancel()
     }
 
     private fun backoffMillis(attempt: Int): Long {

@@ -20,6 +20,25 @@ from .protocol import Envelope, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, utc_iso
 LOGGER = logging.getLogger(__name__)
 
 
+class _AbortedHandshakeFilter(logging.Filter):
+    """Ignore a peer closing its TCP socket before sending any HTTP bytes.
+
+    This is a normal outcome when Android cancels a WebSocket while changing
+    networks.  It isn't a protocol error and the gateway has no session to
+    clean up yet, so emitting a traceback only obscures real failures.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.getMessage() != "opening handshake failed" or not record.exc_info:
+            return True
+        error = record.exc_info[1]
+        while error is not None:
+            if isinstance(error, EOFError) and str(error) == "connection closed while reading HTTP request line":
+                return False
+            error = error.__cause__
+        return True
+
+
 class WebSocketGateway:
     def __init__(self, core: ControlCore, pairing_service: PairingService, provisioning_broker: ProvisioningBroker) -> None:
         self.core = core
@@ -91,12 +110,20 @@ class WebSocketGateway:
             ssl=tls_context,
             max_size=MAX_MESSAGE_BYTES,
             compression=None,
+            logger=self._websocket_logger(),
         ):
             LOGGER.info("WSS gateway listening on %s:%d", host, port)
             if stop_event is None:
                 await asyncio.Future()
             else:
                 await stop_event.wait()
+
+    @staticmethod
+    def _websocket_logger() -> logging.Logger:
+        logger = LOGGER.getChild("websockets")
+        if not any(isinstance(item, _AbortedHandshakeFilter) for item in logger.filters):
+            logger.addFilter(_AbortedHandshakeFilter())
+        return logger
 
     async def _send_error(self, websocket: Any, request_id: str | None, code: str, message: str) -> None:
         from uuid import uuid4
