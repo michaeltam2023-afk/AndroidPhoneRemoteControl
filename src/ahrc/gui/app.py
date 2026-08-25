@@ -27,8 +27,9 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("AHRC 控制台（M1）")
         self.resize(1200, 720)
         tabs = QTabWidget()
-        self.device_page = DevicePage(DeviceQueryService(database))
-        self.pairing_page = PairingPage(pairing_service or PairingService(database), control_plane_url, certificate_fingerprint)
+        active_pairing_service = pairing_service or PairingService(database)
+        self.device_page = DevicePage(DeviceQueryService(database), active_pairing_service)
+        self.pairing_page = PairingPage(active_pairing_service, control_plane_url, certificate_fingerprint)
         tabs.addTab(self.device_page, "设备")
         tabs.addTab(self.pairing_page, "配对")
         self.setCentralWidget(tabs)
@@ -40,9 +41,11 @@ async def run(database_path: Path, bind_host: str, port: int, advertise_host: st
     certificate = await CertificateStore(certificate_dir, advertise_host).ensure()
     provisioning_broker = ProvisioningBroker()
     pairing_service = PairingService(database, provisioning_broker)
+    control_core = ControlCore(database)
+    await control_core.reconcile_after_gateway_restart()
     gateway_stop = asyncio.Event()
     gateway_task = asyncio.create_task(
-        WebSocketGateway(ControlCore(database), pairing_service, provisioning_broker).serve(
+        WebSocketGateway(control_core, pairing_service, provisioning_broker).serve(
             bind_host, port, _build_tls_context(certificate.server_certificate_path, certificate.server_private_key_path), gateway_stop
         )
     )

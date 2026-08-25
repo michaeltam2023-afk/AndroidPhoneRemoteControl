@@ -25,12 +25,29 @@ class ControlCore:
         self._seen_message_ids: set[str] = set()
         self._seen_message_order: list[str] = []
 
+    async def reconcile_after_gateway_restart(self) -> None:
+        """Clear sessions that belonged to a previous gateway process."""
+        now = utc_iso()
+        await self.database.execute(
+            """UPDATE device_sessions
+               SET disconnected_at=?, disconnect_reason='gateway_restarted', updated_at=?
+               WHERE disconnected_at IS NULL""",
+            (now, now),
+        )
+        await self.database.execute(
+            """UPDATE devices SET status='offline', updated_at=?
+               WHERE status IN ('online', 'busy', 'degraded')""",
+            (now,),
+        )
+
     async def accept_hello(self, message: Envelope, remote_address: str | None) -> tuple[Session, Envelope]:
         if message.type != "agent.hello" or message.device_id is None:
             raise ProtocolError(AUTH_FAILED, "agent.hello requires a paired device_id")
-        device = await self.database.fetchone("SELECT device_id, credential_hash FROM devices WHERE device_id=?", (message.device_id,))
+        device = await self.database.fetchone("SELECT device_id, credential_hash, status FROM devices WHERE device_id=?", (message.device_id,))
         if device is None:
             raise ProtocolError(AUTH_FAILED, "device is not paired")
+        if device["status"] == "recovery_required":
+            raise ProtocolError(AUTH_FAILED, "device authorization was revoked; scan a new pairing code and request approval")
         credential = message.payload.get("device_credential")
         if not isinstance(credential, str) or not secrets.compare_digest(device["credential_hash"], self._credential_hash(credential)):
             raise ProtocolError(AUTH_FAILED, "device credential is invalid")
@@ -50,6 +67,9 @@ class ControlCore:
         return session, self._ack(message, {"session_id": session.session_id})
 
     async def receive(self, session: Session, message: Envelope) -> Envelope | None:
+        device = await self.database.fetchone("SELECT status FROM devices WHERE device_id=?", (session.device_id,))
+        if device is None or device["status"] == "recovery_required":
+            raise ProtocolError(AUTH_FAILED, "device authorization was revoked; scan a new pairing code and request approval")
         if message.message_id in self._seen_message_ids:
             return self._ack(message, {"duplicate": True})
         self._seen_message_ids.add(message.message_id)
@@ -76,7 +96,16 @@ class ControlCore:
             "UPDATE device_sessions SET disconnected_at=?, disconnect_reason=?, updated_at=? WHERE session_id=?",
             (now, reason, now, session.session_id),
         )
-        await self.database.execute("UPDATE devices SET status='offline', updated_at=? WHERE device_id=?", (now, session.device_id))
+        other_active_session = await self.database.fetchone(
+            """SELECT session_id FROM device_sessions
+               WHERE device_id=? AND disconnected_at IS NULL AND session_id != ? LIMIT 1""",
+            (session.device_id, session.session_id),
+        )
+        if other_active_session is None:
+            await self.database.execute(
+                "UPDATE devices SET status='offline', updated_at=? WHERE device_id=? AND status != 'recovery_required'",
+                (now, session.device_id),
+            )
 
     async def audit(self, request_id: str, actor: str, action: str, target: str, result: str, details: dict[str, object]) -> None:
         await self.database.execute(

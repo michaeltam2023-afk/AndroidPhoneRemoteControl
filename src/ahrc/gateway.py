@@ -9,6 +9,8 @@ import ssl
 from pathlib import Path
 from typing import Any
 
+from websockets.exceptions import ConnectionClosed
+
 from .certificates import CertificateStore
 from .control import ControlCore, Session
 from .database import Database
@@ -66,6 +68,14 @@ class WebSocketGateway:
                         await websocket.send(response.to_json())
                 except ProtocolError as exc:
                     await self._send_error(websocket, None, exc.code, exc.message)
+                    if session is not None and exc.code == "AUTH_FAILED":
+                        await websocket.close(code=1008, reason="authentication failed")
+                        break
+        except ConnectionClosed as exc:
+            # Android cancels the previous socket during network changes and
+            # profile replacement. A close frame isn't guaranteed in that
+            # case, but the session cleanup below is still sufficient.
+            LOGGER.debug("gateway connection closed: %s", exc)
         except Exception:
             LOGGER.exception("unhandled gateway connection error")
             await self._send_error(websocket, None, INTERNAL_ERROR, "internal gateway error")
@@ -110,6 +120,10 @@ class WebSocketGateway:
             ssl=tls_context,
             max_size=MAX_MESSAGE_BYTES,
             compression=None,
+            # Network callbacks normally close Android sockets immediately.
+            # These pings bound detection of half-open Wi-Fi connections.
+            ping_interval=5,
+            ping_timeout=5,
             logger=self._websocket_logger(),
         ):
             LOGGER.info("WSS gateway listening on %s:%d", host, port)
@@ -162,8 +176,10 @@ async def _run(args: argparse.Namespace) -> None:
     certificate = await CertificateStore(args.certificate_dir, args.advertise_host).ensure()
     broker = ProvisioningBroker()
     pairing_service = PairingService(database, broker)
+    control_core = ControlCore(database)
+    await control_core.reconcile_after_gateway_restart()
     try:
-        await WebSocketGateway(ControlCore(database), pairing_service, broker).serve(args.host, args.port, _build_tls_context(certificate.server_certificate_path, certificate.server_private_key_path))
+        await WebSocketGateway(control_core, pairing_service, broker).serve(args.host, args.port, _build_tls_context(certificate.server_certificate_path, certificate.server_private_key_path))
     finally:
         await database.close()
 

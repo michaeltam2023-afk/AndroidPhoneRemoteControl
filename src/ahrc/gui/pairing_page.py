@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 import json
 
 from PySide6.QtCore import Qt
@@ -21,7 +23,8 @@ from PySide6.QtWidgets import (
 )
 from qasync import asyncSlot
 
-from ..pairing import PairingOffer, PairingService
+from ..errors import DEVICE_OFFLINE, ProtocolError
+from ..pairing import PairingOffer, PairingService, PendingPairing
 from .models import PendingPairingTableModel
 
 
@@ -30,6 +33,7 @@ class PairingPage(QWidget):
         super().__init__()
         self.pairing_service = pairing_service
         self.pending_model = PendingPairingTableModel()
+        self._confirmation_dialogs: set[QMessageBox] = set()
 
         self.control_plane_url = QLineEdit(control_plane_url)
         self.certificate_fingerprint = QLineEdit(certificate_fingerprint)
@@ -107,6 +111,9 @@ class PairingPage(QWidget):
 
     @asyncSlot()
     async def refresh_pending(self) -> None:
+        await self._refresh_pending()
+
+    async def _refresh_pending(self) -> None:
         self.refresh_button.setEnabled(False)
         try:
             items = await self.pairing_service.list_pending()
@@ -117,34 +124,36 @@ class PairingPage(QWidget):
         finally:
             self.refresh_button.setEnabled(True)
 
-    @asyncSlot()
-    async def approve_selected(self) -> None:
+    def approve_selected(self) -> None:
         pairing = self._selected_pairing()
         if pairing is None:
             self.status_label.setText("请先选择待审核设备。")
             return
-        confirmation = QMessageBox.question(self, "批准设备", "确认批准此设备并签发设备凭据？")
-        if confirmation != QMessageBox.StandardButton.Yes:
-            return
+        self._confirm("批准设备", "确认批准此设备并签发设备凭据？", lambda: asyncio.create_task(self._approve(pairing)))
+
+    async def _approve(self, pairing: PendingPairing) -> None:
         try:
             provisioned = await self.pairing_service.approve(pairing.pairing_id)
-            self.status_label.setText(f"已批准设备 {provisioned.device_id}；等待 Agent 完成凭据接收。")
-            await self.refresh_pending()
+            action = "已恢复" if pairing.is_recovery else "已批准"
+            self.status_label.setText(f"{action}设备 {provisioned.device_id}；等待 Agent 完成凭据接收。")
+            await self._refresh_pending()
         except Exception as exc:
-            self.status_label.setText(f"批准失败：{exc}")
+            if isinstance(exc, ProtocolError) and exc.code == DEVICE_OFFLINE:
+                self.status_label.setText("手机配对连接已断开；请让手机重新提交同一配对请求后再批准。")
+            else:
+                self.status_label.setText(f"批准失败：{exc}")
 
-    @asyncSlot()
-    async def reject_selected(self) -> None:
+    def reject_selected(self) -> None:
         pairing = self._selected_pairing()
         if pairing is None:
             self.status_label.setText("请先选择待审核设备。")
             return
-        confirmation = QMessageBox.question(self, "拒绝设备", "确认拒绝此设备的配对请求？")
-        if confirmation != QMessageBox.StandardButton.Yes:
-            return
+        self._confirm("拒绝设备", "确认拒绝此设备的配对请求？", lambda: asyncio.create_task(self._reject(pairing.pairing_id)))
+
+    async def _reject(self, pairing_id: str) -> None:
         try:
-            await self.pairing_service.reject(pairing.pairing_id)
-            await self.refresh_pending()
+            await self.pairing_service.reject(pairing_id)
+            await self._refresh_pending()
         except Exception as exc:
             self.status_label.setText(f"拒绝失败：{exc}")
 
@@ -152,12 +161,26 @@ class PairingPage(QWidget):
         selection = self.pending_table.selectionModel().selectedRows()
         return self.pending_model.item_at(selection[0].row()) if selection else None
 
+    def _confirm(self, title: str, message: str, on_accept: Callable[[], None]) -> None:
+        dialog = QMessageBox(QMessageBox.Icon.Question, title, message, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        dialog.setDefaultButton(QMessageBox.StandardButton.No)
+        self._confirmation_dialogs.add(dialog)
+
+        def clicked(button: QPushButton) -> None:
+            if dialog.standardButton(button) == QMessageBox.StandardButton.Yes:
+                on_accept()
+
+        dialog.buttonClicked.connect(clicked)
+        dialog.finished.connect(lambda _: self._confirmation_dialogs.discard(dialog))
+        dialog.open()
+
     def _show_offer(self, offer: PairingOffer) -> None:
         payload = {
             "control_plane_url": offer.control_plane_url,
             "pairing_id": offer.pairing_id,
             "pairing_secret": offer.secret,
             "certificate_fingerprint": offer.certificate_fingerprint,
+            "expires_at": offer.expires_at,
         }
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         self.offer_text.setPlainText(encoded)

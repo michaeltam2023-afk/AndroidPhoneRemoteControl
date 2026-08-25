@@ -47,6 +47,12 @@ class PendingPairing:
     brand: str | None
     model: str | None
     capabilities: tuple[str, ...]
+    existing_device_id: str | None = None
+    existing_device_name: str | None = None
+
+    @property
+    def is_recovery(self) -> bool:
+        return self.existing_device_id is not None
 
 
 class PairingService:
@@ -82,12 +88,14 @@ class PairingService:
         if session is None:
             raise ProtocolError(AUTH_FAILED, "unknown pairing session")
         now = utc_now()
-        if session["status"] != "open" or now >= self._parse_utc(session["expires_at"]):
+        if now >= self._parse_utc(session["expires_at"]):
             await self._reject(pairing_id, "expired")
+            raise ProtocolError(AUTH_FAILED, "pairing session is not active")
+        if session["status"] not in ("open", "pending_approval"):
             raise ProtocolError(AUTH_FAILED, "pairing session is not active")
         if not secrets.compare_digest(session["secret_hash"], self._secret_hash(secret)):
             failures = int(session["failure_count"]) + 1
-            status = "failed" if failures >= MAX_FAILURES else "open"
+            status = "failed" if failures >= MAX_FAILURES else session["status"]
             await self.database.execute(
                 "UPDATE pairing_sessions SET failure_count=?, status=?, updated_at=? WHERE pairing_id=?",
                 (failures, status, utc_iso(), pairing_id),
@@ -102,41 +110,96 @@ class PairingService:
             "hardware_summary": hardware_summary,
             "capabilities": sorted(set(capabilities)),
         }
+        if session["status"] == "pending_approval":
+            previous = json.loads(session["pending_device_json"] or "{}")
+            if not secrets.compare_digest(previous.get("public_key_fingerprint", ""), pending["public_key_fingerprint"]):
+                raise ProtocolError(AUTH_FAILED, "pairing session is already pending for another device")
         await self.database.execute(
             "UPDATE pairing_sessions SET status='pending_approval', pending_device_json=?, updated_at=? WHERE pairing_id=?",
             (json.dumps(pending, ensure_ascii=False, sort_keys=True), utc_iso(), pairing_id),
         )
-        await self._audit("device", "pairing.request", pairing_id, "pending_approval", {"capabilities": pending["capabilities"]})
+        await self._audit(
+            "device",
+            "pairing.reconnect" if session["status"] == "pending_approval" else "pairing.request",
+            pairing_id,
+            "pending_approval",
+            {"capabilities": pending["capabilities"]},
+        )
 
     async def approve(self, pairing_id: str, device_name: str | None = None) -> ProvisionedDevice:
         session = await self.database.fetchone("SELECT * FROM pairing_sessions WHERE pairing_id = ?", (pairing_id,))
         if session is None or session["status"] != "pending_approval" or session["pending_device_json"] is None:
             raise ProtocolError(VALIDATION_FAILED, "pairing session is not awaiting approval")
+        if utc_now() >= self._parse_utc(session["expires_at"]):
+            await self._reject(pairing_id, "expired")
+            raise ProtocolError(AUTH_FAILED, "pairing session has expired")
         pending = json.loads(session["pending_device_json"])
-        device_id = str(uuid4())
         device_credential = secrets.token_urlsafe(32)
         now = utc_iso()
         hardware = pending["hardware_summary"]
-        await self.database.execute(
-            """INSERT INTO devices
-               (device_id, name, brand, model, status, public_key_fingerprint, credential_hash, created_at, updated_at)
-               VALUES (?, ?, ?, ?, 'offline', ?, ?, ?, ?)""",
-            (device_id, device_name, hardware.get("brand"), hardware.get("model"), pending["public_key_fingerprint"], self._secret_hash(device_credential), now, now),
+        existing = await self.database.fetchone(
+            "SELECT * FROM devices WHERE public_key_fingerprint=?",
+            (pending["public_key_fingerprint"],),
         )
+        is_recovery = existing is not None
+        if existing is None:
+            device_id = str(uuid4())
+            await self.database.execute(
+                """INSERT INTO devices
+                   (device_id, name, brand, model, status, public_key_fingerprint, credential_hash, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, 'offline', ?, ?, ?, ?)""",
+                (device_id, device_name, hardware.get("brand"), hardware.get("model"), pending["public_key_fingerprint"], self._secret_hash(device_credential), now, now),
+            )
+        else:
+            device_id = existing["device_id"]
+            await self.database.execute(
+                """UPDATE devices
+                   SET name=?, brand=?, model=?, status='offline', credential_hash=?, updated_at=?
+                   WHERE device_id=?""",
+                (
+                    device_name if device_name is not None else existing["name"],
+                    hardware.get("brand"),
+                    hardware.get("model"),
+                    self._secret_hash(device_credential),
+                    now,
+                    device_id,
+                ),
+            )
         await self.database.execute(
             "UPDATE pairing_sessions SET status='approved', approved_device_id=?, updated_at=? WHERE pairing_id=?",
             (device_id, now, pairing_id),
         )
         provisioned = ProvisionedDevice(device_id, device_credential)
         if self.credential_deliverer is not None and not await self.credential_deliverer.deliver(pairing_id, provisioned):
-            await self.database.execute("DELETE FROM devices WHERE device_id=?", (device_id,))
+            if existing is None:
+                await self.database.execute("DELETE FROM devices WHERE device_id=?", (device_id,))
+            else:
+                await self.database.execute(
+                    """UPDATE devices SET name=?, brand=?, model=?, status=?, credential_hash=?, updated_at=?
+                       WHERE device_id=?""",
+                    (
+                        existing["name"],
+                        existing["brand"],
+                        existing["model"],
+                        existing["status"],
+                        existing["credential_hash"],
+                        utc_iso(),
+                        device_id,
+                    ),
+                )
             await self.database.execute(
                 "UPDATE pairing_sessions SET status='pending_approval', approved_device_id=NULL, updated_at=? WHERE pairing_id=?",
                 (utc_iso(), pairing_id),
             )
             await self._audit("local_operator", "pairing.delivery", pairing_id, "failed", {"reason": "pairing_session_not_connected"})
             raise ProtocolError(DEVICE_OFFLINE, "Agent pairing connection is no longer active; wait for it to reconnect")
-        await self._audit("local_operator", "pairing.approve", device_id, "approved", {"pairing_id": pairing_id})
+        await self._audit(
+            "local_operator",
+            "pairing.recover" if is_recovery else "pairing.approve",
+            device_id,
+            "approved",
+            {"pairing_id": pairing_id},
+        )
         return provisioned
 
     async def list_pending(self) -> list[PendingPairing]:
@@ -147,8 +210,15 @@ class PairingService:
         )
         result: list[PendingPairing] = []
         for row in rows:
+            if utc_now() >= self._parse_utc(row["expires_at"]):
+                await self._reject(row["pairing_id"], "expired")
+                continue
             pending = json.loads(row["pending_device_json"])
             hardware = pending.get("hardware_summary", {})
+            existing = await self.database.fetchone(
+                "SELECT device_id, name FROM devices WHERE public_key_fingerprint=?",
+                (pending["public_key_fingerprint"],),
+            )
             result.append(
                 PendingPairing(
                     pairing_id=row["pairing_id"],
@@ -157,9 +227,28 @@ class PairingService:
                     brand=hardware.get("brand"),
                     model=hardware.get("model"),
                     capabilities=tuple(pending.get("capabilities", [])),
+                    existing_device_id=existing["device_id"] if existing is not None else None,
+                    existing_device_name=existing["name"] if existing is not None else None,
                 )
             )
         return result
+
+    async def revoke_device(self, device_id: str) -> None:
+        """Invalidate a device credential while preserving its identity and history.
+
+        A revoked device must scan a newly generated pairing code and receive
+        local approval.  Re-approval of the same hardware key rotates the
+        credential and restores this device row instead of creating another.
+        """
+        now = utc_iso()
+        changed = await self.database.execute(
+            """UPDATE devices SET status='recovery_required', credential_hash=?, updated_at=?
+               WHERE device_id=?""",
+            (self._secret_hash(secrets.token_urlsafe(32)), now, device_id),
+        )
+        if changed == 0:
+            raise ProtocolError(VALIDATION_FAILED, "device does not exist")
+        await self._audit("local_operator", "device.revoke", device_id, "recovery_required", {})
 
     async def reject(self, pairing_id: str) -> None:
         await self._reject(pairing_id, "rejected")

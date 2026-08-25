@@ -67,7 +67,7 @@ class DeviceTableModel(QAbstractTableModel):
 
 
 class PendingPairingTableModel(QAbstractTableModel):
-    HEADERS = ("设备", "能力", "过期时间", "公钥指纹")
+    HEADERS = ("设备", "类型", "能力", "过期时间", "公钥指纹")
 
     def __init__(self) -> None:
         super().__init__()
@@ -83,7 +83,14 @@ class PendingPairingTableModel(QAbstractTableModel):
         if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             return None
         item = self._items[index.row()]
-        values = (" ".join(part for part in (item.brand, item.model) if part) or "未知设备", ", ".join(item.capabilities) or "—", item.expires_at, item.public_key_fingerprint)
+        recovery_target = item.existing_device_name or item.existing_device_id
+        values = (
+            " ".join(part for part in (item.brand, item.model) if part) or "未知设备",
+            f"恢复现有设备：{recovery_target}" if item.is_recovery else "新设备",
+            ", ".join(item.capabilities) or "—",
+            item.expires_at,
+            item.public_key_fingerprint,
+        )
         return values[index.column()]
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole):  # noqa: N802

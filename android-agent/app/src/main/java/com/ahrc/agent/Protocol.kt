@@ -14,6 +14,7 @@ data class PairingPayload(
     val pairingId: String,
     val pairingSecret: String,
     val certificateFingerprint: String,
+    val expiresAt: Instant?,
 ) {
     companion object {
         fun parse(raw: String): PairingPayload {
@@ -23,7 +24,8 @@ data class PairingPayload(
             val fingerprint = json.getString("certificate_fingerprint").lowercase()
             require(fingerprint.matches(Regex("[0-9a-f]{64}"))) { "证书指纹必须为 64 位 SHA-256 十六进制字符串" }
             UUID.fromString(json.getString("pairing_id"))
-            return PairingPayload(url, json.getString("pairing_id"), json.getString("pairing_secret"), fingerprint)
+            val expiresAt = json.optString("expires_at").takeIf { it.isNotBlank() }?.let(Instant::parse)
+            return PairingPayload(url, json.getString("pairing_id"), json.getString("pairing_secret"), fingerprint, expiresAt)
         }
     }
 }

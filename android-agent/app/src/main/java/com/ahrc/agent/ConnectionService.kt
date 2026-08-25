@@ -27,6 +27,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.HostnameVerifier
 import kotlin.random.Random
 
 class ConnectionService : Service() {
@@ -92,6 +93,11 @@ class ConnectionService : Service() {
         val closed = CompletableDeferred<Unit>()
         val client = OkHttpClient.Builder()
             .sslSocketFactory(sslContext.socketFactory, trustManager)
+            // The saved profile pins the server leaf certificate. This keeps
+            // a paired device reconnectable when the PC receives a different
+            // LAN address than the one originally placed in the certificate
+            // SAN; the pinned fingerprint remains the peer identity check.
+            .hostnameVerifier(HostnameVerifier { _, _ -> true })
             // A TCP socket can survive a Wi-Fi transition without reporting an
             // error. WebSocket pings bound the time spent on that stale route.
             .pingInterval(15, TimeUnit.SECONDS)

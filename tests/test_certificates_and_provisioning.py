@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
+from websockets.exceptions import ConnectionClosedError
+
 from ahrc.certificates import CertificateStore
 from ahrc.database import Database
 from ahrc.errors import DEVICE_OFFLINE, ProtocolError
@@ -128,3 +130,19 @@ class ProvisioningTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 stop_event.set()
                 await gateway_task
+
+    async def test_gateway_treats_abrupt_websocket_close_as_normal_disconnect(self):
+        from ahrc.control import ControlCore
+
+        class AbruptlyClosedSocket:
+            remote_address = None
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise ConnectionClosedError(None, None)
+
+        gateway = WebSocketGateway(ControlCore(self.database), self.pairing, self.broker)
+        with self.assertNoLogs("ahrc.gateway", "ERROR"):
+            await gateway.handle_connection(AbruptlyClosedSocket())

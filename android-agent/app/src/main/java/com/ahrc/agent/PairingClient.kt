@@ -2,6 +2,7 @@ package com.ahrc.agent
 
 import android.content.Context
 import android.os.Build
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -10,12 +11,14 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Instant
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 class PairingClient(private val context: Context, private val identity: DeviceIdentity) {
-    suspend fun requestApproval(pairing: PairingPayload): AgentProfile = suspendCancellableCoroutine { continuation ->
+    suspend fun requestApproval(pairing: PairingPayload): AgentProfile {
         val (sslContext, trustManager) = pinnedSslContext(pairing.certificateFingerprint)
         val client = OkHttpClient.Builder()
             .sslSocketFactory(sslContext.socketFactory, trustManager)
@@ -25,6 +28,30 @@ class PairingClient(private val context: Context, private val identity: DeviceId
             // address changes after its local certificate was first created.
             .hostnameVerifier(HostnameVerifier { _, _ -> true })
             .build()
+        // Older QR payloads didn't include expiry. The server still enforces
+        // its five-minute TTL; this fallback only bounds local reconnects.
+        val deadline = pairing.expiresAt ?: Instant.now().plusSeconds(PAIRING_TTL_SECONDS)
+        var lastFailure: Throwable? = null
+        try {
+            while (Instant.now().isBefore(deadline)) {
+                try {
+                    return requestApprovalOnce(pairing, client)
+                } catch (error: PairingRequestRejectedException) {
+                    throw error
+                } catch (error: Throwable) {
+                    lastFailure = error
+                    val remaining = deadline.toEpochMilli() - Instant.now().toEpochMilli()
+                    if (remaining > 0) delay(minOf(RETRY_DELAY_MILLIS, remaining))
+                }
+            }
+            throw IllegalStateException("配对请求已过期", lastFailure)
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    private suspend fun requestApprovalOnce(pairing: PairingPayload, client: OkHttpClient): AgentProfile = suspendCancellableCoroutine { continuation ->
         val request = Request.Builder().url(pairing.controlPlaneUrl).build()
         lateinit var socket: WebSocket
         socket = client.newWebSocket(request, object : WebSocketListener() {
@@ -65,7 +92,7 @@ class PairingClient(private val context: Context, private val identity: DeviceId
                                 payload.getString("device_credential"),
                             )
                         }
-                        "error" -> throw IllegalStateException(envelope.getJSONObject("payload").optString("message", "配对被拒绝"))
+                        "error" -> throw PairingRequestRejectedException(envelope.getJSONObject("payload").optString("message", "配对被拒绝"))
                         else -> null
                     }
                     if (profile != null && continuation.isActive) {
@@ -82,5 +109,12 @@ class PairingClient(private val context: Context, private val identity: DeviceId
             }
         })
         continuation.invokeOnCancellation { socket.cancel() }
+    }
+
+    private class PairingRequestRejectedException(message: String) : IllegalStateException(message)
+
+    private companion object {
+        const val PAIRING_TTL_SECONDS = 5 * 60L
+        const val RETRY_DELAY_MILLIS = 2_000L
     }
 }
