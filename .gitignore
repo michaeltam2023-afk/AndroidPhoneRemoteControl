@@ -12,3 +12,5 @@ __pycache__/
 # Android local build state (the Gradle Wrapper itself is tracked).
 android-agent/.gradle/
 android-agent/app/build/
+__pycache__
+__pycache__
