@@ -20,6 +20,7 @@ from ..control import ControlCore
 from ..database import Database
 from ..device_events import DeviceStateEvents
 from ..gateway import WebSocketGateway, _build_tls_context
+from ..inventory import InventoryService
 from ..logging_config import LoggingConfig, add_ui_log_sink, configure_logging, load_logging_config
 from ..pairing import PairingService
 from ..provisioning import ProvisioningBroker
@@ -39,6 +40,7 @@ class MainWindow(QMainWindow):
         certificate_fingerprint: str = "",
         on_shutdown_requested: Callable[[], None] | None = None,
         device_events: DeviceStateEvents | None = None,
+        inventory_service: InventoryService | None = None,
     ) -> None:
         super().__init__()
         self._on_shutdown_requested = on_shutdown_requested
@@ -48,7 +50,12 @@ class MainWindow(QMainWindow):
         tabs = QTabWidget()
         active_pairing_service = pairing_service or PairingService(database)
         active_device_events = device_events or active_pairing_service.device_events
-        self.device_page = DevicePage(DeviceQueryService(database), active_pairing_service, active_device_events)
+        self.device_page = DevicePage(
+            DeviceQueryService(database),
+            active_pairing_service,
+            inventory_service or InventoryService(database),
+            active_device_events,
+        )
         self.pairing_page = PairingPage(active_pairing_service, control_plane_url, certificate_fingerprint)
         tabs.addTab(self.device_page, "设备")
         tabs.addTab(self.pairing_page, "配对")
@@ -93,11 +100,14 @@ async def run(
     provisioning_broker = ProvisioningBroker()
     device_events = DeviceStateEvents()
     pairing_service = PairingService(database, provisioning_broker, device_events)
-    control_core = ControlCore(database, device_events)
+    inventory_service = InventoryService(database)
+    control_core = ControlCore(database, device_events, inventory_service)
     await control_core.reconcile_after_gateway_restart()
     gateway_stop = asyncio.Event()
+    gateway = WebSocketGateway(control_core, pairing_service, provisioning_broker)
+    inventory_service.set_collection_sender(gateway.request_inventory)
     gateway_task = asyncio.create_task(
-        WebSocketGateway(control_core, pairing_service, provisioning_broker).serve(
+        gateway.serve(
             bind_host, port, _build_tls_context(certificate.server_certificate_path, certificate.server_private_key_path), gateway_stop
         )
     )
@@ -110,6 +120,7 @@ async def run(
         certificate_fingerprint=certificate.server_fingerprint,
         on_shutdown_requested=stopped.set,
         device_events=device_events,
+        inventory_service=inventory_service,
     )
     window.show()
     await window.device_page.refresh()

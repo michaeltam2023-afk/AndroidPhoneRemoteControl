@@ -60,14 +60,19 @@ def _parse_uuid(value: object, field_name: str) -> str:
 
 
 def _parse_sent_at(value: object) -> str:
+    return parse_utc_timestamp(value, "sent_at")
+
+
+def parse_utc_timestamp(value: object, field_name: str) -> str:
+    """Validate and canonicalize an ISO-8601 timestamp with a timezone."""
     if not isinstance(value, str):
-        raise ProtocolError(VALIDATION_FAILED, "sent_at must be an ISO-8601 UTC string")
+        raise ProtocolError(VALIDATION_FAILED, f"{field_name} must be an ISO-8601 UTC string")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as exc:
-        raise ProtocolError(VALIDATION_FAILED, "sent_at is not ISO-8601") from exc
+        raise ProtocolError(VALIDATION_FAILED, f"{field_name} is not ISO-8601") from exc
     if parsed.tzinfo is None:
-        raise ProtocolError(VALIDATION_FAILED, "sent_at must include a timezone")
+        raise ProtocolError(VALIDATION_FAILED, f"{field_name} must include a timezone")
     return utc_iso(parsed)
 
 

@@ -18,6 +18,7 @@ from .control import ControlCore, Session
 from .database import Database
 from .device_events import DeviceStateEvents
 from .errors import INTERNAL_ERROR, VALIDATION_FAILED, ProtocolError
+from .inventory import parse_inventory_collect
 from .logging_config import configure_logging, load_logging_config
 from .pairing import PairingService
 from .provisioning import ProvisioningBroker
@@ -50,6 +51,7 @@ class WebSocketGateway:
         self.core = core
         self.pairing_service = pairing_service
         self.provisioning_broker = provisioning_broker
+        self._active_sessions: dict[str, tuple[Session, Any]] = {}
 
     async def handle_connection(self, websocket: Any) -> None:
         session: Session | None = None
@@ -69,6 +71,7 @@ class WebSocketGateway:
                             response = await self._accept_pairing_request(message, websocket)
                         else:
                             session, response = await self.core.accept_hello(message, remote_address)
+                            self._active_sessions[session.device_id] = (session, websocket)
                     else:
                         response = await self.core.receive(session, message)
                     if response is not None:
@@ -91,6 +94,9 @@ class WebSocketGateway:
         finally:
             await self.provisioning_broker.unbind(websocket)
             if session is not None:
+                active = self._active_sessions.get(session.device_id)
+                if active is not None and active[0].session_id == session.session_id:
+                    self._active_sessions.pop(session.device_id, None)
                 await self.core.disconnect(session, "websocket_closed")
             logger.info("network connection closed: remote_address={}, device_id={}", remote_address, session.device_id if session else None)
 
@@ -118,6 +124,34 @@ class WebSocketGateway:
             request_id=message.request_id,
             payload={"pairing_id": pairing_id, "status": "pending_approval"},
         )
+
+    async def request_inventory(self, device_id: str, include_apps: bool = True) -> str | None:
+        """Send a validated collection request to the device's current WSS session."""
+        parse_inventory_collect({"include_apps": include_apps})
+        active = self._active_sessions.get(device_id)
+        if active is None:
+            return None
+        session, websocket = active
+        from uuid import uuid4
+
+        request_id = str(uuid4())
+        message = Envelope(
+            protocol_version=PROTOCOL_VERSION,
+            message_id=str(uuid4()),
+            type="inventory.collect",
+            sent_at=utc_iso(),
+            request_id=request_id,
+            payload={"include_apps": include_apps},
+            device_id=device_id,
+        )
+        try:
+            await websocket.send(message.to_json())
+        except ConnectionClosed:
+            if self._active_sessions.get(device_id, (None, None))[0] == session:
+                self._active_sessions.pop(device_id, None)
+            return None
+        logger.info("inventory collection requested: device_id={}, request_id={}, include_apps={}", device_id, request_id, include_apps)
+        return request_id
 
     async def serve(self, host: str, port: int, tls_context: ssl.SSLContext, stop_event: asyncio.Event | None = None) -> None:
         try:

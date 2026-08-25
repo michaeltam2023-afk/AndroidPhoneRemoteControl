@@ -12,6 +12,7 @@ from loguru import logger
 from .database import Database
 from .device_events import DeviceStateChanged, DeviceStateEvents
 from .errors import AUTH_FAILED, VALIDATION_FAILED, ProtocolError
+from .inventory import InventoryService, parse_inventory_report
 from .protocol import Envelope, PROTOCOL_VERSION, utc_iso
 
 
@@ -23,9 +24,15 @@ class Session:
 
 
 class ControlCore:
-    def __init__(self, database: Database, device_events: DeviceStateEvents | None = None) -> None:
+    def __init__(
+        self,
+        database: Database,
+        device_events: DeviceStateEvents | None = None,
+        inventory_service: InventoryService | None = None,
+    ) -> None:
         self.database = database
         self.device_events = device_events or DeviceStateEvents()
+        self.inventory_service = inventory_service or InventoryService(database)
         self._seen_message_ids: set[str] = set()
         self._seen_message_order: list[str] = []
 
@@ -80,7 +87,7 @@ class ControlCore:
 
     async def receive(self, session: Session, message: Envelope) -> Envelope | None:
         logger.debug("processing device message: type={}, device_id={}, session_id={}", message.type, session.device_id, session.session_id)
-        device = await self.database.fetchone("SELECT status FROM devices WHERE device_id=?", (session.device_id,))
+        device = await self.database.fetchone("SELECT status, last_online_at FROM devices WHERE device_id=?", (session.device_id,))
         if device is None or device["status"] == "recovery_required":
             raise ProtocolError(AUTH_FAILED, "device authorization was revoked; scan a new pairing code and request approval")
         if message.message_id in self._seen_message_ids:
@@ -101,9 +108,29 @@ class ControlCore:
             self._publish_device_state(session.device_id, device["status"], "online", now, "heartbeat")
             return self._ack(message, {"server_time": now})
         if message.type == "inventory.report":
-            await self.audit(message.request_id, "device", "inventory.report", session.device_id, "accepted", message.payload)
-            logger.info("inventory report accepted: device_id={}, request_id={}", session.device_id, message.request_id)
-            return self._ack(message, {})
+            report = parse_inventory_report(message.payload)
+            stored = await self.inventory_service.ingest(session.device_id, report)
+            await self.audit(
+                message.request_id,
+                "device",
+                "inventory.report",
+                session.device_id,
+                "accepted",
+                {
+                    "snapshot_id": stored.snapshot_id,
+                    "content_hash": stored.content_hash,
+                    "application_count": len(report.applications),
+                    "applications_included": report.applications_included,
+                    "application_changes": {
+                        "added": stored.application_changes.added,
+                        "removed": stored.application_changes.removed,
+                        "changed": stored.application_changes.changed,
+                    },
+                },
+            )
+            logger.info("inventory report accepted: device_id={}, request_id={}, snapshot_id={}", session.device_id, message.request_id, stored.snapshot_id)
+            self._publish_device_state(session.device_id, device["status"], device["status"], device["last_online_at"], "inventory_updated")
+            return self._ack(message, {"snapshot_id": stored.snapshot_id, "content_hash": stored.content_hash})
         raise ProtocolError(VALIDATION_FAILED, f"message type {message.type} is not valid after hello in P1")
 
     async def disconnect(self, session: Session, reason: str) -> None:

@@ -21,14 +21,16 @@ class CapabilityDiagnostics(private val context: Context) {
         append("\n电池优化：").append(if (isIgnoringBatteryOptimizations()) "已忽略" else "未忽略")
     }
 
-    private fun isAccessibilityEnabled(): Boolean {
+    fun isAccessibilityEnabled(): Boolean {
         val enabled = Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
         return enabled.split(':').any { it.startsWith(context.packageName, ignoreCase = true) }
     }
 
-    private fun hasNotificationPermission(): Boolean =
+    fun hasNotificationPermission(): Boolean =
         Build.VERSION.SDK_INT < 33 || context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
-    private fun isIgnoringBatteryOptimizations(): Boolean =
+    fun isIgnoringBatteryOptimizations(): Boolean =
         (context.getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(context.packageName)
+
+    fun canRequestPackageInstalls(): Boolean = context.packageManager.canRequestPackageInstalls()
 }

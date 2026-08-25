@@ -11,6 +11,7 @@ import android.net.ConnectivityManager.NetworkCallback
 import android.net.Network
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -26,6 +27,8 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.time.Duration
+import java.time.Instant
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
 import kotlin.random.Random
@@ -35,6 +38,7 @@ class ConnectionService : Service() {
     private var connectionJob: Job? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: NetworkCallback? = null
+    private val serviceStartedAt = Instant.now()
 
     @Volatile
     private var activeWebSocket: WebSocket? = null
@@ -124,18 +128,42 @@ class ConnectionService : Service() {
                         }
                     }
                 }
+                serviceScope.launch {
+                    sendInventoryReport(webSocket, profile, includeApps = true, closed = closed)
+                    while (closed.isActive) {
+                        delay(Duration.ofHours(24).toMillis())
+                        if (closed.isActive) sendInventoryReport(webSocket, profile, includeApps = true, closed = closed)
+                    }
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                // P1 handles server acknowledgements here; task dispatch is added in the next slice.
-                if (JSONObject(text).optString("type") == "error") closed.complete(Unit)
+                val message = runCatching { JSONObject(text) }.getOrElse {
+                    Log.w(TAG, "Ignoring invalid control-plane JSON", it)
+                    return
+                }
+                when (message.optString("type")) {
+                    "inventory.collect" -> {
+                        val requestId = message.optString("request_id")
+                        if (requestId.isBlank()) return
+                        val payload = message.optJSONObject("payload") ?: JSONObject()
+                        val includeApps = runCatching { parseInventoryCollect(payload) }.getOrElse { error ->
+                            Log.w(TAG, "Ignoring invalid inventory.collect request", error)
+                            return
+                        }
+                        serviceScope.launch {
+                            sendInventoryReport(webSocket, profile, includeApps, requestId, closed)
+                        }
+                    }
+                    "error" -> closed.complete(Unit)
+                }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 closed.complete(Unit)
             }
 
-            override fun onFailure(webSocket: WebSocket, throwable: Throwable, response: Response?) {
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 closed.complete(Unit)
             }
         })
@@ -155,6 +183,22 @@ class ConnectionService : Service() {
     private fun requestReconnect() {
         activeCloseSignal?.complete(Unit)
         activeWebSocket?.cancel()
+    }
+
+    private fun sendInventoryReport(
+        webSocket: WebSocket,
+        profile: AgentProfile,
+        includeApps: Boolean,
+        requestId: String = java.util.UUID.randomUUID().toString(),
+        closed: CompletableDeferred<Unit>,
+    ) {
+        val report = runCatching { InventoryCollector(this, serviceStartedAt).collect(includeApps) }.getOrElse { error ->
+            Log.e(TAG, "Inventory collection failed", error)
+            return
+        }
+        if (!webSocket.send(envelope("inventory.report", report, profile.deviceId, requestId))) {
+            closed.complete(Unit)
+        }
     }
 
     private fun backoffMillis(attempt: Int): Long {
@@ -187,6 +231,7 @@ class ConnectionService : Service() {
     companion object {
         private const val CHANNEL_ID = "ahrc_connection"
         private const val NOTIFICATION_ID = 1001
+        private const val TAG = "AhrcConnection"
         private val BACKOFF_SECONDS = longArrayOf(1, 2, 4, 8, 16, 30, 60)
 
         fun start(context: Context) {

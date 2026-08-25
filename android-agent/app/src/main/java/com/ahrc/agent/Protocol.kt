@@ -37,15 +37,22 @@ data class AgentProfile(
     val deviceCredential: String,
 )
 
-fun envelope(type: String, payload: JSONObject, deviceId: String? = null): String = JSONObject().apply {
+fun envelope(type: String, payload: JSONObject, deviceId: String? = null, requestId: String = UUID.randomUUID().toString()): String = JSONObject().apply {
     put("protocol_version", PROTOCOL_VERSION)
     put("message_id", UUID.randomUUID().toString())
     put("type", type)
     put("sent_at", Instant.now().toString())
-    put("request_id", UUID.randomUUID().toString())
+    put("request_id", requestId)
     if (deviceId != null) put("device_id", deviceId)
     put("payload", payload)
 }.toString()
+
+/** Validates the PC's P2-A collection request before any local work begins. */
+fun parseInventoryCollect(payload: JSONObject): Boolean {
+    if (!payload.has("include_apps")) return true
+    return payload.opt("include_apps") as? Boolean
+        ?: throw IllegalArgumentException("inventory.collect include_apps must be a boolean")
+}
 
 fun JSONArray.toStringList(): List<String> = buildList {
     for (index in 0 until length()) add(getString(index))

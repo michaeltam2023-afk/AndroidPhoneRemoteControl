@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, TypeVar
 
 from loguru import logger
 
@@ -61,9 +61,46 @@ CREATE TABLE IF NOT EXISTS audit_events (
     details_json TEXT NOT NULL,
     occurred_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS device_snapshots (
+    snapshot_id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL REFERENCES devices(device_id),
+    collected_at TEXT NOT NULL,
+    hardware_json TEXT NOT NULL,
+    system_json TEXT NOT NULL,
+    network_json TEXT NOT NULL,
+    agent_json TEXT NOT NULL,
+    applications_json TEXT NOT NULL,
+    applications_included INTEGER NOT NULL,
+    applications_unavailable_reason TEXT NULL,
+    content_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS installed_apps (
+    device_id TEXT NOT NULL REFERENCES devices(device_id),
+    package_name TEXT NOT NULL,
+    app_name TEXT NULL,
+    version_name TEXT NULL,
+    version_code INTEGER NULL,
+    is_system_app INTEGER NULL,
+    first_install_at TEXT NULL,
+    last_update_at TEXT NULL,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NULL,
+    last_snapshot_id TEXT NULL REFERENCES device_snapshots(snapshot_id),
+    is_present INTEGER NOT NULL DEFAULT 1,
+    unavailable_reason TEXT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (device_id, package_name)
+);
 CREATE INDEX IF NOT EXISTS idx_device_sessions_device ON device_sessions(device_id, connected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_request ON audit_events(request_id, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_device_snapshots_device ON device_snapshots(device_id, collected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_installed_apps_device ON installed_apps(device_id, is_present, package_name);
 """
+
+T = TypeVar("T")
 
 
 class Database:
@@ -83,7 +120,15 @@ class Database:
         self._connection = sqlite3.connect(self.path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._connection.executescript(SCHEMA)
+        self._migrate_inventory_schema(self._connection)
         self._connection.commit()
+
+    @staticmethod
+    def _migrate_inventory_schema(connection: sqlite3.Connection) -> None:
+        """Apply additive P2-A migrations for databases created during development."""
+        snapshot_columns = {row["name"] for row in connection.execute("PRAGMA table_info(device_snapshots)")}
+        if "applications_unavailable_reason" not in snapshot_columns:
+            connection.execute("ALTER TABLE device_snapshots ADD COLUMN applications_unavailable_reason TEXT NULL")
 
     async def close(self) -> None:
         if self._connection is not None:
@@ -113,6 +158,22 @@ class Database:
     def _fetchall(self, sql: str, parameters: tuple[Any, ...]) -> list[dict[str, Any]]:
         rows = self._require_connection().execute(sql, parameters).fetchall()
         return [dict(row) for row in rows]
+
+    async def transaction(self, operation: Callable[[sqlite3.Connection], T]) -> T:
+        """Run related reads and writes as one SQLite transaction off the UI loop."""
+        async with self._lock:
+            return await asyncio.to_thread(self._transaction, operation)
+
+    def _transaction(self, operation: Callable[[sqlite3.Connection], T]) -> T:
+        connection = self._require_connection()
+        try:
+            connection.execute("BEGIN")
+            result = operation(connection)
+            connection.commit()
+            return result
+        except Exception:
+            connection.rollback()
+            raise
 
     async def _run(self, function: Any, *args: Any) -> Any:
         async with self._lock:
