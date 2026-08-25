@@ -10,6 +10,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import javax.net.ssl.HostnameVerifier
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -18,6 +19,11 @@ class PairingClient(private val context: Context, private val identity: DeviceId
         val (sslContext, trustManager) = pinnedSslContext(pairing.certificateFingerprint)
         val client = OkHttpClient.Builder()
             .sslSocketFactory(sslContext.socketFactory, trustManager)
+            // The QR payload pins the exact DER SHA-256 of the server leaf
+            // certificate. That authenticates the peer more strongly than a
+            // hostname check and keeps a pairing QR usable when the PC's LAN
+            // address changes after its local certificate was first created.
+            .hostnameVerifier(HostnameVerifier { _, _ -> true })
             .build()
         val request = Request.Builder().url(pairing.controlPlaneUrl).build()
         lateinit var socket: WebSocket
