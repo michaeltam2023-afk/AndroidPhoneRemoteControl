@@ -1,6 +1,6 @@
 # AHRC — Android 设备群控平台
 
-当前实现覆盖 P1 基线与 P2-A/P2-B/P2-C：配对、注册、WSS 会话、设备清单采集、版本化配置下发/回执、结构化日志上报及基础 PySide6 GUI。任务调度和 APK 管理仍属于后续切片。
+当前实现覆盖 P1、P2-A/P2-B/P2-C 与 P3-A：配对、注册、WSS 会话、设备清单采集、版本化配置下发/回执、结构化日志上报、APK 受控导入及基础 PySide6 GUI。APK 任务投递与安装仍属于后续切片。
 
 `android-agent/` 现已包含 P0/P1 Android Agent 的初始 Kotlin 实现（配对、证书钉扎、前台 WSS 服务及重连）；具体构建与验证步骤见 [Android Agent README](android-agent/README.md)。
 
@@ -28,8 +28,11 @@ ahrc-console --database .\data\ahrc.sqlite3 --advertise-host 192.168.1.20
 - **配对**：生成 5 分钟有效的二维码载荷、查看待审核 Agent 请求并确认批准或拒绝。
 - **配置**：编辑受校验的 JSON 配置、向在线设备下发并查看成功或结构化失败回执。
 - **设备日志**：按设备和级别查询 Agent 上报的结构化日志，并查看请求链路与安全详情。
+- **APK 制品**：异步导入、哈希去重并解析已签名 APK 的包名、版本与签名证书；尚不向设备下发或安装。
 
 设备页可请求立即采集并查看最新硬件、系统、网络、Agent 快照及应用变更；协议分别见 [P2-A](docs/P2-A_INVENTORY_PROTOCOL.md)、[P2-B](docs/P2-B_CONFIGURATION_PROTOCOL.md) 与 [P2-C](docs/P2-C_LOG_PROTOCOL.md)。
+
+APK 制品存储与 Android SDK 前提见 [P3-A](docs/P3-A_ARTIFACT_STORAGE.md)。
 
 首次启动会在 `data/certificates/` 生成本地 CA、WSS 服务端证书及私钥，并自动把叶证书 SHA-256 指纹填入配对二维码。请在首台设备配对前，用 `--advertise-host` 指定 PC 可被手机访问的局域网 IPv4 地址；该地址会写入证书 SAN。证书私钥不进入源码库，应仅由本机用户帐户访问。
 

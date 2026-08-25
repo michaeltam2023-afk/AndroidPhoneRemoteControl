@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication, QMainWindow, QSplitter, QTabWidget, 
 from qasync import QEventLoop
 
 from ..agent_logs import AgentLogService
+from ..artifacts import ArtifactService
 from ..certificates import CertificateStore
 from ..configuration import ConfigurationService
 from ..control import ControlCore
@@ -29,6 +30,7 @@ from ..provisioning import ProvisioningBroker
 from ..services import DeviceQueryService
 from .device_page import DevicePage
 from .agent_log_page import AgentLogPage
+from .artifact_page import ArtifactPage
 from .configuration_page import ConfigurationPage
 from .log_panel import LogPanel
 from .pairing_page import PairingPage
@@ -47,6 +49,7 @@ class MainWindow(QMainWindow):
         inventory_service: InventoryService | None = None,
         configuration_service: ConfigurationService | None = None,
         agent_log_service: AgentLogService | None = None,
+        artifact_service: ArtifactService | None = None,
     ) -> None:
         super().__init__()
         self._on_shutdown_requested = on_shutdown_requested
@@ -73,10 +76,12 @@ class MainWindow(QMainWindow):
             agent_log_service or AgentLogService(database),
             active_device_events,
         )
+        self.artifact_page = ArtifactPage(artifact_service or ArtifactService(database, Path("data/artifacts")))
         tabs.addTab(self.device_page, "设备")
         tabs.addTab(self.pairing_page, "配对")
         tabs.addTab(self.configuration_page, "配置")
         tabs.addTab(self.agent_log_page, "设备日志")
+        tabs.addTab(self.artifact_page, "APK 制品")
         self.log_panel = LogPanel()
         self._ui_log_sink_id = add_ui_log_sink(logging_config, self.log_panel.write)
         splitter = QSplitter(Qt.Orientation.Vertical)
@@ -121,6 +126,7 @@ async def run(
     inventory_service = InventoryService(database)
     configuration_service = ConfigurationService(database)
     agent_log_service = AgentLogService(database)
+    artifact_service = ArtifactService(database, database_path.parent / "artifacts")
     control_core = ControlCore(database, device_events, inventory_service, configuration_service, agent_log_service)
     await control_core.reconcile_after_gateway_restart()
     gateway_stop = asyncio.Event()
@@ -144,12 +150,14 @@ async def run(
         inventory_service=inventory_service,
         configuration_service=configuration_service,
         agent_log_service=agent_log_service,
+        artifact_service=artifact_service,
     )
     window.show()
     await window.device_page.refresh()
     await window.pairing_page.refresh_pending()
     await window.configuration_page.refresh()
     await window.agent_log_page.refresh()
+    await window.artifact_page.refresh()
     try:
         await stopped.wait()
     finally:

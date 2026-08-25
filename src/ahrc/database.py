@@ -138,6 +138,19 @@ CREATE TABLE IF NOT EXISTS agent_log_events (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS artifacts (
+    artifact_id TEXT PRIMARY KEY,
+    organization_id TEXT NULL,
+    artifact_type TEXT NOT NULL,
+    sha256 TEXT NOT NULL UNIQUE,
+    size_bytes INTEGER NOT NULL,
+    relative_path TEXT NOT NULL UNIQUE,
+    metadata_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    retention_until TEXT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_device_sessions_device ON device_sessions(device_id, connected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_request ON audit_events(request_id, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_device_snapshots_device ON device_snapshots(device_id, collected_at DESC);
@@ -146,6 +159,7 @@ CREATE INDEX IF NOT EXISTS idx_device_config_receipts_device ON device_config_re
 CREATE INDEX IF NOT EXISTS idx_device_config_receipts_request ON device_config_receipts(request_id);
 CREATE INDEX IF NOT EXISTS idx_agent_log_events_device_time ON agent_log_events(device_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_log_events_request ON agent_log_events(request_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_artifacts_type_created ON artifacts(artifact_type, created_at DESC);
 """
 
 T = TypeVar("T")
