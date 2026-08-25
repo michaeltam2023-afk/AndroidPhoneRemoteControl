@@ -1,0 +1,12 @@
+# Copy this file to data/ahrc.toml, then restart the desktop console.
+# Valid levels: TRACE, DEBUG, INFO, SUCCESS, WARNING, ERROR, CRITICAL.
+
+[logging]
+# Minimum level shown in the log panel at the bottom of the desktop window.
+ui_level = "DEBUG"
+
+# Minimum level written to the local log file.
+file_level = "DEBUG"
+
+# Relative paths are resolved from the current working directory.
+file_path = "data/logs/ahrc.log"

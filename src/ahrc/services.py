@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from loguru import logger
+
 from .database import Database
 
 
@@ -44,4 +46,5 @@ class DeviceQueryService:
                 ORDER BY CASE status WHEN 'online' THEN 0 WHEN 'busy' THEN 1 ELSE 2 END, COALESCE(name, device_id) COLLATE NOCASE""",
             parameters,
         )
+        logger.debug("device list queried: search={!r}, count={}", normalized, len(rows))
         return [DeviceListItem(**row) for row in rows]

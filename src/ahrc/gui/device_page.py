@@ -8,6 +8,7 @@ from collections.abc import Callable
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QTableView, QVBoxLayout, QWidget
 from qasync import asyncSlot
+from loguru import logger
 
 from ..services import DeviceQueryService
 from ..pairing import PairingService
@@ -70,6 +71,7 @@ class DevicePage(QWidget):
     async def _revoke_device(self, device_id: str, display_name: str) -> None:
         self.revoke_button.setEnabled(False)
         try:
+            logger.info("operator requested device revocation: device_id={}", device_id)
             await self.pairing_service.revoke_device(device_id)
             self.status_label.setText(f"已撤销 {display_name}；请生成新配对码让设备重新扫码。")
             await self._refresh()

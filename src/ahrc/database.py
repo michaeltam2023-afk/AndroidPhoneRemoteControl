@@ -7,6 +7,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Iterable
 
+from loguru import logger
+
 
 SCHEMA = """
 PRAGMA journal_mode = WAL;
@@ -74,6 +76,7 @@ class Database:
 
     async def initialize(self) -> None:
         await self._run(self._initialize, self.path.parent)
+        logger.info("database initialized: path={}", self.path)
 
     def _initialize(self, parent: Path) -> None:
         parent.mkdir(parents=True, exist_ok=True)
@@ -86,6 +89,7 @@ class Database:
         if self._connection is not None:
             await self._run(self._connection.close)
             self._connection = None
+            logger.info("database closed: path={}", self.path)
 
     async def execute(self, sql: str, parameters: Iterable[Any] = ()) -> int:
         return await self._run(self._execute, sql, tuple(parameters))

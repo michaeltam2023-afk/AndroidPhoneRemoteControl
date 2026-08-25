@@ -7,6 +7,8 @@ import secrets
 from dataclasses import dataclass
 from uuid import uuid4
 
+from loguru import logger
+
 from .database import Database
 from .errors import AUTH_FAILED, VALIDATION_FAILED, ProtocolError
 from .protocol import Envelope, PROTOCOL_VERSION, utc_iso
@@ -27,6 +29,7 @@ class ControlCore:
 
     async def reconcile_after_gateway_restart(self) -> None:
         """Clear sessions that belonged to a previous gateway process."""
+        logger.info("reconciling device sessions after gateway restart")
         now = utc_iso()
         await self.database.execute(
             """UPDATE device_sessions
@@ -64,13 +67,16 @@ class ControlCore:
             (now, now, session.device_id),
         )
         await self.audit(message.request_id, "device", "session.connect", session.device_id, "accepted", {"session_id": session.session_id})
+        logger.info("device session authenticated: device_id={}, session_id={}, remote_address={}", session.device_id, session.session_id, remote_address)
         return session, self._ack(message, {"session_id": session.session_id})
 
     async def receive(self, session: Session, message: Envelope) -> Envelope | None:
+        logger.debug("processing device message: type={}, device_id={}, session_id={}", message.type, session.device_id, session.session_id)
         device = await self.database.fetchone("SELECT status FROM devices WHERE device_id=?", (session.device_id,))
         if device is None or device["status"] == "recovery_required":
             raise ProtocolError(AUTH_FAILED, "device authorization was revoked; scan a new pairing code and request approval")
         if message.message_id in self._seen_message_ids:
+            logger.debug("duplicate device message acknowledged: message_id={}, device_id={}", message.message_id, session.device_id)
             return self._ack(message, {"duplicate": True})
         self._seen_message_ids.add(message.message_id)
         self._seen_message_order.append(message.message_id)
@@ -87,6 +93,7 @@ class ControlCore:
             return self._ack(message, {"server_time": now})
         if message.type == "inventory.report":
             await self.audit(message.request_id, "device", "inventory.report", session.device_id, "accepted", message.payload)
+            logger.info("inventory report accepted: device_id={}, request_id={}", session.device_id, message.request_id)
             return self._ack(message, {})
         raise ProtocolError(VALIDATION_FAILED, f"message type {message.type} is not valid after hello in P1")
 
@@ -106,6 +113,7 @@ class ControlCore:
                 "UPDATE devices SET status='offline', updated_at=? WHERE device_id=? AND status != 'recovery_required'",
                 (now, session.device_id),
             )
+        logger.info("device session disconnected: device_id={}, session_id={}, reason={}", session.device_id, session.session_id, reason)
 
     async def audit(self, request_id: str, actor: str, action: str, target: str, result: str, details: dict[str, object]) -> None:
         await self.database.execute(

@@ -5,24 +5,36 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+import tomllib
 from pathlib import Path
 
-from PySide6.QtWidgets import QApplication, QMainWindow, QTabWidget
+from loguru import logger
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QMainWindow, QSplitter, QTabWidget, QVBoxLayout, QWidget
 from qasync import QEventLoop
 
 from ..certificates import CertificateStore
 from ..control import ControlCore
 from ..database import Database
 from ..gateway import WebSocketGateway, _build_tls_context
+from ..logging_config import LoggingConfig, add_ui_log_sink, configure_logging, load_logging_config
 from ..pairing import PairingService
 from ..provisioning import ProvisioningBroker
 from ..services import DeviceQueryService
 from .device_page import DevicePage
+from .log_panel import LogPanel
 from .pairing_page import PairingPage
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, database: Database, pairing_service: PairingService | None = None, control_plane_url: str = "wss://127.0.0.1:8443", certificate_fingerprint: str = "") -> None:
+    def __init__(
+        self,
+        database: Database,
+        logging_config: LoggingConfig,
+        pairing_service: PairingService | None = None,
+        control_plane_url: str = "wss://127.0.0.1:8443",
+        certificate_fingerprint: str = "",
+    ) -> None:
         super().__init__()
         self.setWindowTitle("AHRC 控制台（M1）")
         self.resize(1200, 720)
@@ -32,10 +44,28 @@ class MainWindow(QMainWindow):
         self.pairing_page = PairingPage(active_pairing_service, control_plane_url, certificate_fingerprint)
         tabs.addTab(self.device_page, "设备")
         tabs.addTab(self.pairing_page, "配对")
-        self.setCentralWidget(tabs)
+        self.log_panel = LogPanel()
+        self._ui_log_sink_id = add_ui_log_sink(logging_config, self.log_panel.write)
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.addWidget(tabs)
+        splitter.addWidget(self.log_panel)
+        splitter.setSizes([480, 240])
+        central = QWidget()
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(splitter)
+        self.setCentralWidget(central)
 
 
-async def run(database_path: Path, bind_host: str, port: int, advertise_host: str, certificate_dir: Path) -> None:
+async def run(
+    database_path: Path,
+    bind_host: str,
+    port: int,
+    advertise_host: str,
+    certificate_dir: Path,
+    logging_config: LoggingConfig,
+) -> None:
+    logger.info("starting desktop console: database={}, gateway={}:{}", database_path, bind_host, port)
     database = Database(database_path)
     await database.initialize()
     certificate = await CertificateStore(certificate_dir, advertise_host).ensure()
@@ -49,7 +79,7 @@ async def run(database_path: Path, bind_host: str, port: int, advertise_host: st
             bind_host, port, _build_tls_context(certificate.server_certificate_path, certificate.server_private_key_path), gateway_stop
         )
     )
-    window = MainWindow(database, pairing_service, f"wss://{advertise_host}:{port}", certificate.server_fingerprint)
+    window = MainWindow(database, logging_config, pairing_service, f"wss://{advertise_host}:{port}", certificate.server_fingerprint)
     window.show()
     await window.device_page.refresh()
     await window.pairing_page.refresh_pending()
@@ -58,6 +88,7 @@ async def run(database_path: Path, bind_host: str, port: int, advertise_host: st
     try:
         await stopped.wait()
     finally:
+        logger.info("stopping desktop console")
         gateway_stop.set()
         await gateway_task
         await database.close()
@@ -70,12 +101,19 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8443)
     parser.add_argument("--advertise-host", default="127.0.0.1", help="PC LAN address to include in the WSS URL and certificate SAN")
     parser.add_argument("--certificate-dir", type=Path, default=Path("data/certificates"))
+    parser.add_argument("--config", type=Path, default=Path("data/ahrc.toml"), help="TOML file containing [logging] settings")
     args = parser.parse_args()
+    try:
+        logging_config = load_logging_config(args.config)
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        parser.error(f"could not load logging configuration {args.config}: {exc}")
+    configure_logging(logging_config)
+    logger.info("logging configured: ui_level={}, file_level={}, file={}", logging_config.ui_level, logging_config.file_level, logging_config.file_path)
     application = QApplication(sys.argv)
     loop = QEventLoop(application)
     asyncio.set_event_loop(loop)
     with loop:
-        loop.run_until_complete(run(args.database, args.bind_host, args.port, args.advertise_host, args.certificate_dir))
+        loop.run_until_complete(run(args.database, args.bind_host, args.port, args.advertise_host, args.certificate_dir, logging_config))
 
 
 if __name__ == "__main__":

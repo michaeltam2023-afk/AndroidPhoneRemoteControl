@@ -14,6 +14,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
+from loguru import logger
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +46,7 @@ class CertificateStore:
             if not all(path.is_file() for path in paths):
                 raise RuntimeError("incomplete local certificate material; restore or remove the complete certificate directory")
             certificate = x509.load_pem_x509_certificate(server_certificate_path.read_bytes())
+            logger.info("reused local TLS certificate: directory={}, server_name={}", self.directory, self.server_name)
             return CertificateBundle(self.directory, ca_certificate_path, server_certificate_path, server_private_key_path, self._fingerprint(certificate))
 
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -85,6 +87,7 @@ class CertificateStore:
         self._write_public(ca_certificate_path, ca_certificate)
         self._write_private(server_private_key_path, server_key)
         self._write_public(server_certificate_path, server_certificate)
+        logger.info("created local TLS certificate: directory={}, server_name={}", self.directory, self.server_name)
         return CertificateBundle(self.directory, ca_certificate_path, server_certificate_path, server_private_key_path, self._fingerprint(server_certificate))
 
     def _san_name(self) -> x509.GeneralName:

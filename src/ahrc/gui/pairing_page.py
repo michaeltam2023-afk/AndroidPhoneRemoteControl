@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from qasync import asyncSlot
+from loguru import logger
 
 from ..errors import DEVICE_OFFLINE, ProtocolError
 from ..pairing import PairingOffer, PairingService, PendingPairing
@@ -101,6 +102,7 @@ class PairingPage(QWidget):
             return
         self.create_button.setEnabled(False)
         try:
+            logger.info("operator requested a new pairing offer")
             offer = await self.pairing_service.create_offer(url, fingerprint)
             self._show_offer(offer)
             self.status_label.setText(f"配对码有效至 {offer.expires_at}")
@@ -133,6 +135,7 @@ class PairingPage(QWidget):
 
     async def _approve(self, pairing: PendingPairing) -> None:
         try:
+            logger.info("operator requested pairing approval: pairing_id={}", pairing.pairing_id)
             provisioned = await self.pairing_service.approve(pairing.pairing_id)
             action = "已恢复" if pairing.is_recovery else "已批准"
             self.status_label.setText(f"{action}设备 {provisioned.device_id}；等待 Agent 完成凭据接收。")
@@ -152,6 +155,7 @@ class PairingPage(QWidget):
 
     async def _reject(self, pairing_id: str) -> None:
         try:
+            logger.info("operator requested pairing rejection: pairing_id={}", pairing_id)
             await self.pairing_service.reject(pairing_id)
             await self._refresh_pending()
         except Exception as exc:

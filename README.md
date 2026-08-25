@@ -45,3 +45,18 @@ ahrc-console --database .\data\ahrc.sqlite3 --advertise-host 192.168.1.20
 ```powershell
 ahrc-gateway --advertise-host 192.168.1.20
 ```
+
+## 日志
+
+桌面控制台底部会显示最近 300 行日志，可使用“清空日志”按钮清除当前显示；日志始终写入本地文件。默认使用 `DEBUG` 级别，文件路径为 `data/logs/ahrc.log`，单个文件达到 10 MB 时自动轮换，并保留 14 天。
+
+将 [ahrc.toml.example](ahrc.toml.example) 复制为 `data/ahrc.toml` 后，可分别设置界面和文件的最小输出级别：
+
+```toml
+[logging]
+ui_level = "INFO"
+file_level = "DEBUG"
+file_path = "data/logs/ahrc.log"
+```
+
+两种启动命令均可通过 `--config <path>` 指向其他 TOML 配置文件。

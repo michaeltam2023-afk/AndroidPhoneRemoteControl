@@ -6,15 +6,18 @@ import argparse
 import asyncio
 import logging
 import ssl
+import tomllib
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
 from websockets.exceptions import ConnectionClosed
 
 from .certificates import CertificateStore
 from .control import ControlCore, Session
 from .database import Database
 from .errors import INTERNAL_ERROR, VALIDATION_FAILED, ProtocolError
+from .logging_config import configure_logging, load_logging_config
 from .pairing import PairingService
 from .provisioning import ProvisioningBroker
 from .protocol import Envelope, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, utc_iso
@@ -50,13 +53,16 @@ class WebSocketGateway:
     async def handle_connection(self, websocket: Any) -> None:
         session: Session | None = None
         remote_address = self._remote_address(websocket)
+        logger.info("network connection opened: remote_address={}", remote_address)
         try:
             async for raw in websocket:
                 if isinstance(raw, bytes):
+                    logger.warning("rejected binary control message: remote_address={}", remote_address)
                     await self._send_error(websocket, None, "VALIDATION_FAILED", "binary control messages are not supported")
                     continue
                 try:
                     message = Envelope.from_json(raw)
+                    logger.debug("network message received: type={}, device_id={}, request_id={}", message.type, message.device_id, message.request_id)
                     if session is None:
                         if message.type == "pairing.request":
                             response = await self._accept_pairing_request(message, websocket)
@@ -66,7 +72,9 @@ class WebSocketGateway:
                         response = await self.core.receive(session, message)
                     if response is not None:
                         await websocket.send(response.to_json())
+                        logger.debug("network response sent: type={}, device_id={}, request_id={}", response.type, response.device_id, response.request_id)
                 except ProtocolError as exc:
+                    logger.warning("protocol request rejected: code={}, remote_address={}, message={}", exc.code, remote_address, exc.message)
                     await self._send_error(websocket, None, exc.code, exc.message)
                     if session is not None and exc.code == "AUTH_FAILED":
                         await websocket.close(code=1008, reason="authentication failed")
@@ -83,6 +91,7 @@ class WebSocketGateway:
             await self.provisioning_broker.unbind(websocket)
             if session is not None:
                 await self.core.disconnect(session, "websocket_closed")
+            logger.info("network connection closed: remote_address={}, device_id={}", remote_address, session.device_id if session else None)
 
     async def _accept_pairing_request(self, message: Envelope, websocket: Any) -> Envelope:
         payload = message.payload
@@ -97,6 +106,7 @@ class WebSocketGateway:
             raise ProtocolError(VALIDATION_FAILED, "hardware_summary object and capabilities list are required")
         await self.pairing_service.submit_request(pairing_id, secret, public_key, hardware_summary, capabilities)
         await self.provisioning_broker.bind(pairing_id, websocket, websocket.send, message.request_id)
+        logger.info("pairing request accepted for operator review: pairing_id={}, remote_address={}", pairing_id, self._remote_address(websocket))
         from uuid import uuid4
 
         return Envelope(
@@ -152,6 +162,7 @@ class WebSocketGateway:
         )
         try:
             await websocket.send(error.to_json())
+            logger.debug("network error response sent: code={}, request_id={}", code, error.request_id)
         except Exception:
             LOGGER.debug("could not send protocol error", exc_info=True)
 
@@ -191,8 +202,14 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8443)
     parser.add_argument("--certificate-dir", type=Path, default=Path("data/certificates"))
     parser.add_argument("--advertise-host", default="127.0.0.1", help="LAN address placed in the server certificate SAN")
+    parser.add_argument("--config", type=Path, default=Path("data/ahrc.toml"), help="TOML file containing [logging] settings")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    try:
+        logging_config = load_logging_config(args.config)
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        parser.error(f"could not load logging configuration {args.config}: {exc}")
+    configure_logging(logging_config)
+    logger.info("starting gateway: host={}, port={}, database={}", args.host, args.port, args.database)
     asyncio.run(_run(args))
 
 

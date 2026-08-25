@@ -10,6 +10,8 @@ from datetime import timedelta
 from typing import Protocol
 from uuid import uuid4
 
+from loguru import logger
+
 from .database import Database
 from .errors import AUTH_FAILED, DEVICE_OFFLINE, VALIDATION_FAILED, ProtocolError
 from .protocol import utc_iso, utc_now
@@ -74,6 +76,7 @@ class PairingService:
             (pairing_id, self._secret_hash(secret), expires_at, now, now),
         )
         await self._audit("local_operator", "pairing.create", pairing_id, "created", {"expires_at": expires_at})
+        logger.info("pairing offer created: pairing_id={}, expires_at={}", pairing_id, expires_at)
         return PairingOffer(pairing_id, secret, expires_at, certificate_fingerprint, control_plane_url)
 
     async def submit_request(
@@ -84,6 +87,7 @@ class PairingService:
         hardware_summary: dict[str, object],
         capabilities: list[str],
     ) -> None:
+        logger.info("pairing request received: pairing_id={}, capability_count={}", pairing_id, len(capabilities))
         session = await self.database.fetchone("SELECT * FROM pairing_sessions WHERE pairing_id = ?", (pairing_id,))
         if session is None:
             raise ProtocolError(AUTH_FAILED, "unknown pairing session")
@@ -125,6 +129,7 @@ class PairingService:
             "pending_approval",
             {"capabilities": pending["capabilities"]},
         )
+        logger.info("pairing request is pending approval: pairing_id={}", pairing_id)
 
     async def approve(self, pairing_id: str, device_name: str | None = None) -> ProvisionedDevice:
         session = await self.database.fetchone("SELECT * FROM pairing_sessions WHERE pairing_id = ?", (pairing_id,))
@@ -192,6 +197,7 @@ class PairingService:
                 (utc_iso(), pairing_id),
             )
             await self._audit("local_operator", "pairing.delivery", pairing_id, "failed", {"reason": "pairing_session_not_connected"})
+            logger.warning("pairing approval rolled back because the connection is unavailable: pairing_id={}", pairing_id)
             raise ProtocolError(DEVICE_OFFLINE, "Agent pairing connection is no longer active; wait for it to reconnect")
         await self._audit(
             "local_operator",
@@ -200,6 +206,7 @@ class PairingService:
             "approved",
             {"pairing_id": pairing_id},
         )
+        logger.info("pairing approved: pairing_id={}, device_id={}, recovery={}", pairing_id, device_id, is_recovery)
         return provisioned
 
     async def list_pending(self) -> list[PendingPairing]:
@@ -249,10 +256,12 @@ class PairingService:
         if changed == 0:
             raise ProtocolError(VALIDATION_FAILED, "device does not exist")
         await self._audit("local_operator", "device.revoke", device_id, "recovery_required", {})
+        logger.info("device authorization revoked: device_id={}", device_id)
 
     async def reject(self, pairing_id: str) -> None:
         await self._reject(pairing_id, "rejected")
         await self._audit("local_operator", "pairing.reject", pairing_id, "rejected", {})
+        logger.info("pairing rejected: pairing_id={}", pairing_id)
 
     async def _reject(self, pairing_id: str, status: str) -> None:
         await self.database.execute(
