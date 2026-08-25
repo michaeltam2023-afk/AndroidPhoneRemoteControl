@@ -1,0 +1,178 @@
+package com.ahrc.agent
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.util.Base64
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+
+/**
+ * Sequential receiver for the P3-C WSS APK transfer messages.
+ *
+ * APK data is written only to the Agent's private cache.  A byte stream is
+ * accepted only when every chunk is in order and its completed digest, size,
+ * package, version and signing certificate agree with the persisted task.
+ */
+sealed class ArtifactTransferOutcome {
+    data class Started(val record: AgentTaskRecord) : ArtifactTransferOutcome()
+    data class Verified(val record: AgentTaskRecord, val apkFile: File) : ArtifactTransferOutcome()
+    data class Failed(val record: AgentTaskRecord?, val artifactId: String?, val code: String, val message: String) : ArtifactTransferOutcome()
+    object Ignored : ArtifactTransferOutcome()
+}
+
+class ArtifactTransferReceiver(context: Context, private val taskStore: AgentTaskStore) {
+    private val appContext = context.applicationContext
+    private val transferRoot = File(appContext.cacheDir, "apk-transfers")
+    private val activeTransfers = mutableMapOf<String, TransferState>()
+
+    fun start(payload: JSONObject): ArtifactTransferOutcome {
+        val taskId = payload.optString("task_id")
+        val executionId = payload.optString("execution_id")
+        val artifactId = payload.optString("artifact_id")
+        val record = taskStore.findByExecutionId(executionId)
+            ?: return ArtifactTransferOutcome.Failed(null, artifactId.takeIf { it.isNotBlank() }, "ARTIFACT_TRANSFER_INVALID", "No accepted install execution exists")
+        if (record.kind != "app.install" || record.taskId != taskId || record.status in TERMINAL_TASK_STATES) {
+            return failure(record, artifactId, "ARTIFACT_TRANSFER_INVALID", "Transfer start does not match an active install task")
+        }
+        val chunkSize = (payload.opt("chunk_size") as? Number)?.toInt()
+        val totalChunks = (payload.opt("total_chunks") as? Number)?.toInt()
+        val expectedChunks = ((record.sizeBytes ?: 0L) + MAX_CHUNK_BYTES - 1L) / MAX_CHUNK_BYTES
+        if (
+            chunkSize == null || chunkSize !in 1..MAX_CHUNK_BYTES || totalChunks == null || totalChunks <= 0 ||
+            expectedChunks != totalChunks.toLong() || !metadataMatches(record, payload)
+        ) {
+            return failure(record, artifactId, "ARTIFACT_TRANSFER_INVALID", "Transfer manifest does not match the accepted APK task")
+        }
+        return try {
+            activeTransfers.remove(executionId)?.close()
+            transferRoot.mkdirs()
+            val part = File(transferRoot, "${record.executionId}.apk.part")
+            val completed = File(transferRoot, "${record.executionId}.apk")
+            part.delete()
+            completed.delete()
+            val state = TransferState(record, part, completed, FileOutputStream(part, false), MessageDigest.getInstance("SHA-256"), chunkSize, totalChunks)
+            activeTransfers[executionId] = state
+            ArtifactTransferOutcome.Started(record)
+        } catch (error: Exception) {
+            failure(record, artifactId, "ARTIFACT_TRANSFER_IO_FAILED", "Could not create the private APK cache: ${error.javaClass.simpleName}")
+        }
+    }
+
+    fun append(payload: JSONObject): ArtifactTransferOutcome {
+        val executionId = payload.optString("execution_id")
+        val state = activeTransfers[executionId]
+            ?: return ArtifactTransferOutcome.Failed(taskStore.findByExecutionId(executionId), payload.optString("artifact_id"), "ARTIFACT_TRANSFER_SEQUENCE_INVALID", "No active APK transfer exists")
+        val artifactId = payload.optString("artifact_id")
+        val sequence = (payload.opt("sequence") as? Number)?.toInt()
+        val totalChunks = (payload.opt("total_chunks") as? Number)?.toInt()
+        val data = payload.optString("data_base64")
+        if (
+            payload.optString("task_id") != state.record.taskId || artifactId != state.record.artifactId ||
+            payload.optString("sha256") != state.record.sha256 || sequence != state.nextSequence || totalChunks != state.totalChunks || data.isBlank()
+        ) {
+            return abort(state, "ARTIFACT_TRANSFER_SEQUENCE_INVALID", "APK chunk sequence or identity is invalid")
+        }
+        return try {
+            val decoded = Base64.decode(data, Base64.NO_WRAP)
+            val remaining = (state.record.sizeBytes ?: 0L) - state.receivedBytes
+            if (decoded.isEmpty() || decoded.size > state.chunkSize || decoded.size.toLong() > remaining) {
+                abort(state, "ARTIFACT_TRANSFER_SIZE_MISMATCH", "APK chunk size is invalid")
+            } else {
+                state.output.write(decoded)
+                state.digest.update(decoded)
+                state.receivedBytes += decoded.size.toLong()
+                state.nextSequence += 1
+                ArtifactTransferOutcome.Ignored
+            }
+        } catch (error: Exception) {
+            abort(state, "ARTIFACT_TRANSFER_INVALID", "APK chunk Base64 data is invalid")
+        }
+    }
+
+    fun complete(payload: JSONObject): ArtifactTransferOutcome {
+        val executionId = payload.optString("execution_id")
+        val state = activeTransfers[executionId]
+            ?: return ArtifactTransferOutcome.Failed(taskStore.findByExecutionId(executionId), payload.optString("artifact_id"), "ARTIFACT_TRANSFER_SEQUENCE_INVALID", "No active APK transfer exists")
+        val expectedSize = state.record.sizeBytes ?: 0L
+        if (
+            payload.optString("task_id") != state.record.taskId || payload.optString("artifact_id") != state.record.artifactId ||
+            payload.optString("sha256") != state.record.sha256 || (payload.opt("size_bytes") as? Number)?.toLong() != expectedSize ||
+            (payload.opt("total_chunks") as? Number)?.toInt() != state.totalChunks || state.nextSequence != state.totalChunks || state.receivedBytes != expectedSize
+        ) {
+            return abort(state, "ARTIFACT_TRANSFER_SIZE_MISMATCH", "APK transfer did not receive the expected byte count")
+        }
+        return try {
+            state.output.flush()
+            state.output.fd.sync()
+            state.close()
+            activeTransfers.remove(executionId)
+            val actualSha256 = state.digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            if (actualSha256 != state.record.sha256) {
+                state.partFile.delete()
+                return failure(state.record, state.record.artifactId, "ARTIFACT_TRANSFER_HASH_MISMATCH", "APK SHA-256 verification failed")
+            }
+            if (!verifyArchive(state.record, state.partFile)) {
+                state.partFile.delete()
+                return failure(state.record, state.record.artifactId, "ARTIFACT_TRANSFER_METADATA_MISMATCH", "APK package, version or signing certificate does not match the accepted task")
+            }
+            if (!state.partFile.renameTo(state.apkFile)) {
+                state.partFile.delete()
+                return failure(state.record, state.record.artifactId, "ARTIFACT_TRANSFER_IO_FAILED", "Could not finalize the verified APK cache")
+            }
+            ArtifactTransferOutcome.Verified(state.record, state.apkFile)
+        } catch (error: Exception) {
+            abort(state, "ARTIFACT_TRANSFER_IO_FAILED", "Could not finalize the APK transfer: ${error.javaClass.simpleName}")
+        }
+    }
+
+    private fun metadataMatches(record: AgentTaskRecord, payload: JSONObject): Boolean =
+        record.artifactId == payload.optString("artifact_id") &&
+            record.sha256 == payload.optString("sha256") &&
+            record.sizeBytes == (payload.opt("size_bytes") as? Number)?.toLong() &&
+            record.packageName == payload.optString("package_name") &&
+            record.versionName == payload.optString("version_name") &&
+            record.versionCode == (payload.opt("version_code") as? Number)?.toLong() &&
+            record.certificateSha256 == payload.optString("certificate_sha256")
+
+    @Suppress("DEPRECATION")
+    private fun verifyArchive(record: AgentTaskRecord, apkFile: File): Boolean {
+        val archive = appContext.packageManager.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES) ?: return false
+        if (archive.packageName != record.packageName || archive.versionName != record.versionName || archive.longVersionCode != record.versionCode) return false
+        val signers = archive.signingInfo?.apkContentsSigners ?: return false
+        val expectedCertificate = record.certificateSha256 ?: return false
+        return signers.any { signer ->
+            MessageDigest.getInstance("SHA-256").digest(signer.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 0xff) } == expectedCertificate
+        }
+    }
+
+    private fun abort(state: TransferState, code: String, message: String): ArtifactTransferOutcome {
+        activeTransfers.remove(state.record.executionId)
+        state.close()
+        state.partFile.delete()
+        return failure(state.record, state.record.artifactId, code, message)
+    }
+
+    private fun failure(record: AgentTaskRecord, artifactId: String?, code: String, message: String) =
+        ArtifactTransferOutcome.Failed(record, artifactId?.takeIf { it.isNotBlank() }, code, message)
+
+    private data class TransferState(
+        val record: AgentTaskRecord,
+        val partFile: File,
+        val apkFile: File,
+        val output: FileOutputStream,
+        val digest: MessageDigest,
+        val chunkSize: Int,
+        val totalChunks: Int,
+        var nextSequence: Int = 0,
+        var receivedBytes: Long = 0L,
+    ) {
+        fun close() = runCatching { output.close() }
+    }
+
+    companion object {
+        private const val MAX_CHUNK_BYTES = 180 * 1024
+        private val TERMINAL_TASK_STATES = setOf("succeeded", "failed", "cancelled")
+    }
+}

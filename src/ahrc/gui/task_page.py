@@ -7,6 +7,7 @@ import json
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QComboBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 from qasync import asyncSlot
 
+from ..artifacts import ArtifactRecord, ArtifactService
 from ..device_events import DeviceStateChanged, DeviceStateEvents
 from ..services import DeviceQueryService
 from ..task_events import TaskStateChanged, TaskStateEvents
@@ -30,7 +32,7 @@ from ..tasking import TaskExecution, TaskService, TaskSummary
 
 
 class TaskPage(QWidget):
-    """Creates only the system-confirmed P3-B ``app.uninstall`` task type."""
+    """Creates system-confirmed uninstall and APK install task executions."""
 
     def __init__(
         self,
@@ -38,10 +40,12 @@ class TaskPage(QWidget):
         task_service: TaskService,
         device_events: DeviceStateEvents,
         task_events: TaskStateEvents,
+        artifact_service: ArtifactService | None = None,
     ) -> None:
         super().__init__()
         self.device_queries = device_queries
         self.task_service = task_service
+        self.artifact_service = artifact_service
         self._refreshing = False
         self._device_unsubscribe = device_events.subscribe(self._on_device_state_changed)
         self._task_unsubscribe = task_events.subscribe(self._on_task_state_changed)
@@ -54,6 +58,12 @@ class TaskPage(QWidget):
         self.device_table.horizontalHeader().setStretchLastSection(True)
         self.package_name = QLineEdit()
         self.package_name.setPlaceholderText("例如 com.example.app")
+        self.task_kind = QComboBox()
+        self.task_kind.addItem("卸载应用", "app.uninstall")
+        self.task_kind.addItem("安装已导入 APK", "app.install")
+        self.artifact_selector = QComboBox()
+        self.artifact_selector.setPlaceholderText("请选择已导入且就绪的 APK")
+        self._artifacts: list[ArtifactRecord] = []
         self.timeout_seconds = QSpinBox()
         self.timeout_seconds.setRange(30, 3_600)
         self.timeout_seconds.setValue(600)
@@ -73,7 +83,11 @@ class TaskPage(QWidget):
 
         form = QFormLayout()
         form.addRow("目标设备（仅在线）", self.device_table)
-        form.addRow("卸载包名", self.package_name)
+        form.addRow("操作", self.task_kind)
+        self.package_label = QLabel("卸载包名")
+        form.addRow(self.package_label, self.package_name)
+        self.artifact_label = QLabel("安装 APK")
+        form.addRow(self.artifact_label, self.artifact_selector)
         form.addRow("超时（秒）", self.timeout_seconds)
         controls = QHBoxLayout()
         controls.addWidget(self.create_button)
@@ -84,17 +98,19 @@ class TaskPage(QWidget):
         splitter.addWidget(self.details)
         splitter.setSizes([320, 190])
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("卸载必须在每台设备上经 Android 系统界面确认；不会尝试静默卸载。"))
+        layout.addWidget(QLabel("安装和卸载均必须在每台设备上经 Android 系统界面确认；不会尝试静默操作。"))
         layout.addLayout(form)
         layout.addWidget(QLabel("任务执行记录"))
         layout.addLayout(controls)
         layout.addWidget(splitter, 1)
         layout.addWidget(self.status)
 
-        self.create_button.clicked.connect(self.create_uninstall)
+        self.create_button.clicked.connect(self.create_task)
         self.refresh_button.clicked.connect(self.refresh)
         self.task_table.itemSelectionChanged.connect(lambda: asyncio.create_task(self._show_selected_details()))
         self.destroyed.connect(lambda: self._unsubscribe())
+        self.task_kind.currentIndexChanged.connect(self._update_operation_fields)
+        self._update_operation_fields()
 
     def _unsubscribe(self) -> None:
         self._device_unsubscribe()
@@ -110,7 +126,20 @@ class TaskPage(QWidget):
     @asyncSlot()
     async def refresh(self) -> None:
         await self._refresh_devices()
+        await self._refresh_artifacts()
         await self._refresh_tasks()
+
+    def _update_operation_fields(self) -> None:
+        install = self._selected_kind() == "app.install"
+        self.package_label.setVisible(not install)
+        self.package_name.setVisible(not install)
+        self.artifact_label.setVisible(install)
+        self.artifact_selector.setVisible(install)
+        self.create_button.setText("创建安装任务" if install else "创建卸载任务")
+
+    def _selected_kind(self) -> str:
+        value = self.task_kind.currentData()
+        return value if isinstance(value, str) else "app.uninstall"
 
     async def _refresh_devices(self) -> None:
         if self._refreshing:
@@ -139,6 +168,32 @@ class TaskPage(QWidget):
         finally:
             self._refreshing = False
 
+    async def _refresh_artifacts(self) -> None:
+        if self.artifact_service is None:
+            self.artifact_selector.clear()
+            self.artifact_selector.addItem("APK 制品服务未配置", None)
+            return
+        try:
+            current = self.artifact_selector.currentData()
+            self._artifacts = await self.artifact_service.list_artifacts("apk")
+            self.artifact_selector.blockSignals(True)
+            self.artifact_selector.clear()
+            ready = [item for item in self._artifacts if item.status == "ready"]
+            if not ready:
+                self.artifact_selector.addItem("暂无可安装的已导入 APK", None)
+            for artifact in ready:
+                label = artifact.metadata.application_label or artifact.metadata.package_name
+                self.artifact_selector.addItem(
+                    f"{label} · {artifact.metadata.package_name} · {artifact.metadata.version_name} ({artifact.metadata.version_code})",
+                    artifact.artifact_id,
+                )
+            index = self.artifact_selector.findData(current)
+            if index >= 0:
+                self.artifact_selector.setCurrentIndex(index)
+            self.artifact_selector.blockSignals(False)
+        except Exception as exc:
+            self.status.setText(f"加载 APK 制品失败：{exc}")
+
     async def _refresh_tasks(self) -> None:
         try:
             self._summaries = await self.task_service.list_summaries()
@@ -147,7 +202,7 @@ class TaskPage(QWidget):
             for row, task in enumerate(self._summaries):
                 values = (
                     task.kind,
-                    str(task.parameters.get("package_name", "—")),
+                    self._task_target_text(task),
                     task.status,
                     str(task.total_count),
                     str(task.succeeded_count),
@@ -165,12 +220,36 @@ class TaskPage(QWidget):
         except Exception as exc:
             self.status.setText(f"加载任务记录失败：{exc}")
 
-    def create_uninstall(self) -> None:
+    @staticmethod
+    def _task_target_text(task: TaskSummary) -> str:
+        package_name = str(task.parameters.get("package_name", "—"))
+        if task.kind == "app.install":
+            return f"{package_name} {task.parameters.get('version_name', '—')} ({task.parameters.get('version_code', '—')})"
+        return package_name
+
+    def create_task(self) -> None:
+        if self._selected_kind() == "app.install":
+            self.create_install()
+        else:
+            self.create_uninstall()
+
+    def _selected_device_ids(self) -> list[str]:
         device_ids = [
             item.data(Qt.ItemDataRole.UserRole)
             for row in range(self.device_table.rowCount())
             if (item := self.device_table.item(row, 0)) is not None and item.checkState() == Qt.CheckState.Checked
         ]
+        return [item for item in device_ids if isinstance(item, str)]
+
+    def _selected_device_names(self) -> list[str]:
+        return [
+            self.device_table.item(row, 1).text()
+            for row in range(self.device_table.rowCount())
+            if self.device_table.item(row, 0).checkState() == Qt.CheckState.Checked
+        ]
+
+    def create_uninstall(self) -> None:
+        device_ids = self._selected_device_ids()
         package_name = self.package_name.text().strip()
         if not device_ids:
             self.status.setText("请至少选择一台在线设备。")
@@ -178,7 +257,7 @@ class TaskPage(QWidget):
         if not package_name:
             self.status.setText("请输入要卸载的包名。")
             return
-        names = [self.device_table.item(row, 1).text() for row in range(self.device_table.rowCount()) if self.device_table.item(row, 0).checkState() == Qt.CheckState.Checked]
+        names = self._selected_device_names()
         answer = QMessageBox.question(
             self,
             "确认创建卸载任务",
@@ -187,7 +266,32 @@ class TaskPage(QWidget):
             QMessageBox.StandardButton.No,
         )
         if answer == QMessageBox.StandardButton.Yes:
-            asyncio.create_task(self._create_uninstall([item for item in device_ids if isinstance(item, str)], package_name))
+            asyncio.create_task(self._create_uninstall(device_ids, package_name))
+
+    def create_install(self) -> None:
+        device_ids = self._selected_device_ids()
+        artifact_id = self.artifact_selector.currentData()
+        if not device_ids:
+            self.status.setText("请至少选择一台在线设备。")
+            return
+        artifact = next((item for item in self._artifacts if item.artifact_id == artifact_id), None)
+        if artifact is None:
+            self.status.setText("请选择一个已导入且状态为就绪的 APK。")
+            return
+        names = self._selected_device_names()
+        answer = QMessageBox.question(
+            self,
+            "确认创建安装任务",
+            "将在 {count} 台设备上交付并请求安装：\n{package_name}\n版本：{version_name} ({version_code})\nSHA-256：{sha}\n\n"
+            "目标设备：{devices}\n\nAPK 会先在设备私有目录中完成 SHA-256 与大小校验；每台设备仍需人工在 Android 系统安装界面确认。".format(
+                count=len(device_ids), package_name=artifact.metadata.package_name, version_name=artifact.metadata.version_name,
+                version_code=artifact.metadata.version_code, sha=artifact.sha256, devices=", ".join(names),
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            asyncio.create_task(self._create_install(device_ids, artifact.artifact_id))
 
     async def _create_uninstall(self, device_ids: list[str], package_name: str) -> None:
         self.create_button.setEnabled(False)
@@ -197,6 +301,17 @@ class TaskPage(QWidget):
             await self._refresh_tasks()
         except Exception as exc:
             self.status.setText(f"创建卸载任务失败：{exc}")
+        finally:
+            self.create_button.setEnabled(True)
+
+    async def _create_install(self, device_ids: list[str], artifact_id: str) -> None:
+        self.create_button.setEnabled(False)
+        try:
+            summary = await self.task_service.create_app_install(device_ids, artifact_id, self.timeout_seconds.value())
+            self.status.setText(f"已创建安装任务 {summary.task_id}，目标 {summary.total_count} 台设备。")
+            await self._refresh_tasks()
+        except Exception as exc:
+            self.status.setText(f"创建安装任务失败：{exc}")
         finally:
             self.create_button.setEnabled(True)
 

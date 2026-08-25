@@ -204,6 +204,18 @@ class ControlCore:
                 message.request_id, "device", "task.completed", execution.execution_id, execution.status, {"task_id": execution.task_id}
             )
             return self._ack(message, {"task_id": execution.task_id, "execution_id": execution.execution_id, "status": execution.status})
+        if message.type == "artifact.transfer.ack":
+            execution = await self.task_service.record_artifact_transfer_ack(session.device_id, message.request_id, message.payload)
+            await self.audit(
+                message.request_id, "device", "artifact.transfer.ack", execution.execution_id, "accepted", {"task_id": execution.task_id}
+            )
+            return self._ack(message, {"task_id": execution.task_id, "execution_id": execution.execution_id, "status": execution.status})
+        if message.type == "artifact.transfer.failed":
+            execution = await self.task_service.record_artifact_transfer_failed(session.device_id, message.request_id, message.payload)
+            await self.audit(
+                message.request_id, "device", "artifact.transfer.failed", execution.execution_id, "failed", {"task_id": execution.task_id}
+            )
+            return self._ack(message, {"task_id": execution.task_id, "execution_id": execution.execution_id, "status": execution.status})
         raise ProtocolError(VALIDATION_FAILED, f"message type {message.type} is not valid after hello in P1")
 
     async def disconnect(self, session: Session, reason: str) -> None:

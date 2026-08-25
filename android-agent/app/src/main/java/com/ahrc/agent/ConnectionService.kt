@@ -26,6 +26,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.channels.Channel
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -33,6 +34,8 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.time.Instant
+import java.io.File
+import java.io.FileInputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -48,6 +51,8 @@ class ConnectionService : Service() {
     private val configurationStore by lazy { ConfigurationStore(this) }
     private val agentLogBuffer by lazy { AgentLogBuffer(this) }
     private val taskStore by lazy { AgentTaskStore(this) }
+    private val artifactTransferReceiver by lazy { ArtifactTransferReceiver(this, taskStore) }
+    private val taskCommands = Channel<TaskCommand>(Channel.UNLIMITED)
     private val pendingLogAcknowledgements = ConcurrentHashMap<String, Set<String>>()
     private val taskStatusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -55,6 +60,15 @@ class ConnectionService : Service() {
             serviceScope.launch { reportStoredTask(executionId) }
         }
     }
+
+    private data class TaskCommand(
+        val type: String,
+        val webSocket: WebSocket,
+        val profile: AgentProfile,
+        val requestId: String,
+        val payload: JSONObject,
+        val closed: CompletableDeferred<Unit>,
+    )
 
     @Volatile
     private var activeWebSocket: WebSocket? = null
@@ -67,6 +81,15 @@ class ConnectionService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        serviceScope.launch {
+            for (command in taskCommands) {
+                when (command.type) {
+                    "task.dispatch" -> receiveTaskDispatch(command.webSocket, command.profile, command.requestId, command.payload, command.closed)
+                    "artifact.transfer.start", "artifact.transfer.chunk", "artifact.transfer.complete" ->
+                        receiveArtifactTransfer(command.type, command.webSocket, command.profile, command.requestId, command.payload, command.closed)
+                }
+            }
+        }
         ContextCompat.registerReceiver(
             this,
             taskStatusReceiver,
@@ -101,6 +124,7 @@ class ConnectionService : Service() {
         connectionJob?.cancel()
         requestReconnect()
         unregisterReceiver(taskStatusReceiver)
+        taskCommands.close()
         networkCallback?.let { callback -> connectivityManager?.unregisterNetworkCallback(callback) }
         networkCallback = null
         super.onDestroy()
@@ -182,6 +206,11 @@ class ConnectionService : Service() {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (text.toByteArray(Charsets.UTF_8).size > MAX_CONTROL_MESSAGE_BYTES) {
+                    Log.w(TAG, "Ignoring oversized control-plane message")
+                    closed.complete(Unit)
+                    return
+                }
                 val message = runCatching { JSONObject(text) }.getOrElse {
                     Log.w(TAG, "Ignoring invalid control-plane JSON", it)
                     return
@@ -215,9 +244,13 @@ class ConnectionService : Service() {
                         val requestId = message.optString("request_id")
                         if (requestId.isBlank()) return
                         val payload = message.optJSONObject("payload") ?: JSONObject()
-                        serviceScope.launch {
-                            receiveTaskDispatch(webSocket, profile, requestId, payload, closed)
-                        }
+                        taskCommands.trySend(TaskCommand("task.dispatch", webSocket, profile, requestId, payload, closed))
+                    }
+                    "artifact.transfer.start", "artifact.transfer.chunk", "artifact.transfer.complete" -> {
+                        val requestId = message.optString("request_id")
+                        if (requestId.isBlank()) return
+                        val payload = message.optJSONObject("payload") ?: JSONObject()
+                        taskCommands.trySend(TaskCommand(message.optString("type"), webSocket, profile, requestId, payload, closed))
                     }
                     "error" -> closed.complete(Unit)
                 }
@@ -368,6 +401,10 @@ class ConnectionService : Service() {
         payload: JSONObject,
         closed: CompletableDeferred<Unit>,
     ) {
+        if (payload.optString("kind") == "app.install") {
+            receiveAppInstallDispatch(webSocket, profile, requestId, payload, closed)
+            return
+        }
         val dispatch = runCatching { parseAppUninstallDispatch(payload) }.getOrElse { error ->
             recordAgentLog(
                 "WARNING",
@@ -433,12 +470,146 @@ class ConnectionService : Service() {
         }
     }
 
+    private fun receiveAppInstallDispatch(
+        webSocket: WebSocket,
+        profile: AgentProfile,
+        requestId: String,
+        payload: JSONObject,
+        closed: CompletableDeferred<Unit>,
+    ) {
+        val dispatch = runCatching { parseAppInstallDispatch(payload) }.getOrElse { error ->
+            recordAgentLog(
+                "WARNING", "task", "TASK_DISPATCH_REJECTED", "Install task dispatch was rejected", requestId,
+                JSONObject().put("exception_type", error.javaClass.simpleName),
+            )
+            flushLogsWhenThresholdReached(webSocket, profile, closed)
+            return
+        }
+        val existing = taskStore.findByIdempotencyKey(dispatch.idempotencyKey)
+        if (existing != null) {
+            if (existing.taskId != dispatch.taskId || existing.executionId != dispatch.executionId || existing.kind != "app.install") {
+                recordAgentLog("WARNING", "task", "TASK_IDEMPOTENCY_CONFLICT", "Task dispatch idempotency key conflicts with an existing execution", requestId)
+                return
+            }
+            sendTaskRecord(webSocket, profile, existing, closed)
+            return
+        }
+        val accepted = taskStore.create(dispatch, requestId)
+        sendTaskAccepted(webSocket, profile, accepted, closed)
+        recordAgentLog(
+            "INFO", "task", "APK_INSTALL_ACCEPTED", "APK install task accepted; awaiting verified artifact transfer", requestId,
+            JSONObject().put("task_id", accepted.taskId).put("artifact_id", dispatch.artifactId).put("package_name", dispatch.packageName),
+        )
+    }
+
+    private fun receiveArtifactTransfer(
+        type: String,
+        webSocket: WebSocket,
+        profile: AgentProfile,
+        requestId: String,
+        payload: JSONObject,
+        closed: CompletableDeferred<Unit>,
+    ) {
+        val outcome = when (type) {
+            "artifact.transfer.start" -> artifactTransferReceiver.start(payload)
+            "artifact.transfer.chunk" -> artifactTransferReceiver.append(payload)
+            "artifact.transfer.complete" -> artifactTransferReceiver.complete(payload)
+            else -> ArtifactTransferOutcome.Ignored
+        }
+        when (outcome) {
+            is ArtifactTransferOutcome.Started -> {
+                val running = taskStore.updateStatus(outcome.record.executionId, "running") ?: return
+                sendTaskProgress(webSocket, profile, running, "正在接收并校验 APK", closed)
+                recordAgentLog(
+                    "INFO", "artifact", "APK_TRANSFER_STARTED", "Receiving APK into private storage", requestId,
+                    JSONObject().put("task_id", running.taskId).put("artifact_id", running.artifactId),
+                )
+            }
+            is ArtifactTransferOutcome.Verified -> {
+                sendArtifactTransferAck(webSocket, profile, outcome.record, closed)
+                recordAgentLog(
+                    "INFO", "artifact", "APK_TRANSFER_VERIFIED", "APK SHA-256 and metadata verification succeeded", requestId,
+                    JSONObject().put("task_id", outcome.record.taskId).put("artifact_id", outcome.record.artifactId),
+                )
+                try {
+                    requestSystemInstall(outcome.record, outcome.apkFile)
+                    recordAgentLog(
+                        "INFO", "task", "PACKAGE_INSTALL_REQUESTED", "Android package installer install request created", requestId,
+                        JSONObject().put("task_id", outcome.record.taskId).put("package_name", outcome.record.packageName),
+                    )
+                } catch (error: Exception) {
+                    val failed = taskStore.complete(
+                        outcome.record.executionId,
+                        "failed",
+                        "PACKAGE_INSTALL_FAILED",
+                        "Could not request Android install: ${error.javaClass.simpleName}",
+                        JSONObject().put("package_name", outcome.record.packageName).put("phase", "install_request"),
+                    ) ?: return
+                    sendTaskCompleted(webSocket, profile, failed, closed)
+                } finally {
+                    outcome.apkFile.delete()
+                }
+            }
+            is ArtifactTransferOutcome.Failed -> {
+                val record = outcome.record
+                if (record == null || outcome.artifactId == null) {
+                    recordAgentLog("WARNING", "artifact", "APK_TRANSFER_REJECTED", outcome.message, requestId)
+                    return
+                }
+                sendArtifactTransferFailed(webSocket, profile, record, outcome.code, outcome.message, closed)
+                val failed = taskStore.complete(
+                    record.executionId,
+                    "failed",
+                    "ARTIFACT_TRANSFER_FAILED",
+                    outcome.message,
+                    JSONObject().put("package_name", record.packageName).put("artifact_id", outcome.artifactId).put("transfer_error_code", outcome.code),
+                ) ?: return
+                sendTaskCompleted(webSocket, profile, failed, closed)
+                recordAgentLog(
+                    "WARNING", "artifact", "APK_TRANSFER_FAILED", outcome.message, requestId,
+                    JSONObject().put("task_id", record.taskId).put("error_code", outcome.code),
+                )
+            }
+            ArtifactTransferOutcome.Ignored -> Unit
+        }
+    }
+
     private fun requestSystemUninstall(record: AgentTaskRecord) {
         val callback = Intent(this, PackageInstallerStatusReceiver::class.java)
             .putExtra(PackageInstallerStatusReceiver.EXTRA_EXECUTION_ID, record.executionId)
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
         val statusReceiver = PendingIntent.getBroadcast(this, record.executionId.hashCode(), callback, flags)
         packageManager.packageInstaller.uninstall(record.packageName, statusReceiver.intentSender)
+    }
+
+    private fun requestSystemInstall(record: AgentTaskRecord, apkFile: File) {
+        check(packageManager.canRequestPackageInstalls()) { "REQUEST_INSTALL_PACKAGES is not granted for this Agent" }
+        val installer = packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+            setAppPackageName(record.packageName)
+        }
+        val sessionId = installer.createSession(params)
+        try {
+            val session = installer.openSession(sessionId)
+            try {
+                FileInputStream(apkFile).use { source ->
+                    session.openWrite("base.apk", 0, record.sizeBytes ?: -1L).use { destination ->
+                        source.copyTo(destination)
+                        session.fsync(destination)
+                    }
+                }
+                val callback = Intent(this, PackageInstallerStatusReceiver::class.java)
+                    .putExtra(PackageInstallerStatusReceiver.EXTRA_EXECUTION_ID, record.executionId)
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                val statusReceiver = PendingIntent.getBroadcast(this, record.executionId.hashCode(), callback, flags)
+                session.commit(statusReceiver.intentSender)
+            } finally {
+                session.close()
+            }
+        } catch (error: Exception) {
+            runCatching { installer.abandonSession(sessionId) }
+            throw error
+        }
     }
 
     private fun replayStoredTasks(webSocket: WebSocket, profile: AgentProfile, closed: CompletableDeferred<Unit>) {
@@ -503,13 +674,57 @@ class ConnectionService : Service() {
             put("status", record.status)
             put("completed_at", record.completedAt ?: record.updatedAt)
             if (record.status != "succeeded") {
-                put("error_code", record.errorCode ?: "PACKAGE_UNINSTALL_FAILED")
+                put("error_code", record.errorCode ?: if (record.kind == "app.install") "PACKAGE_INSTALL_FAILED" else "PACKAGE_UNINSTALL_FAILED")
                 put("error_message", record.errorMessage ?: "Android package operation failed")
             }
             put("result", record.result)
         }
         return sendTaskEnvelope(webSocket, profile, "task.completed", payload, record.requestId, closed)
     }
+
+    private fun sendArtifactTransferAck(
+        webSocket: WebSocket,
+        profile: AgentProfile,
+        record: AgentTaskRecord,
+        closed: CompletableDeferred<Unit>,
+    ): Boolean = sendTaskEnvelope(
+        webSocket,
+        profile,
+        "artifact.transfer.ack",
+        JSONObject().apply {
+            put("task_id", record.taskId)
+            put("execution_id", record.executionId)
+            put("artifact_id", record.artifactId)
+            put("sha256", record.sha256)
+            put("size_bytes", record.sizeBytes)
+            put("received_at", Instant.now().toString())
+        },
+        record.requestId,
+        closed,
+    )
+
+    private fun sendArtifactTransferFailed(
+        webSocket: WebSocket,
+        profile: AgentProfile,
+        record: AgentTaskRecord,
+        code: String,
+        message: String,
+        closed: CompletableDeferred<Unit>,
+    ): Boolean = sendTaskEnvelope(
+        webSocket,
+        profile,
+        "artifact.transfer.failed",
+        JSONObject().apply {
+            put("task_id", record.taskId)
+            put("execution_id", record.executionId)
+            put("artifact_id", record.artifactId)
+            put("error_code", code)
+            put("error_message", message)
+            put("failed_at", Instant.now().toString())
+        },
+        record.requestId,
+        closed,
+    )
 
     private fun sendTaskEnvelope(
         webSocket: WebSocket,
@@ -591,6 +806,7 @@ class ConnectionService : Service() {
         private val BACKOFF_SECONDS = longArrayOf(1, 2, 4, 8, 16, 30, 60)
         private const val LOG_UPLOAD_INTERVAL_MILLIS = 5_000L
         private const val LOG_UPLOAD_THRESHOLD_BYTES = 64 * 1024
+        private const val MAX_CONTROL_MESSAGE_BYTES = 256 * 1024
         const val ACTION_TASK_STATE_CHANGED = "com.ahrc.agent.TASK_STATE_CHANGED"
 
         fun start(context: Context) {

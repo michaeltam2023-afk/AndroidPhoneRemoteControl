@@ -9,7 +9,7 @@ import android.os.Build
 import android.util.Log
 import kotlin.concurrent.thread
 
-/** Receives the official PackageInstaller result for one interactive uninstall. */
+/** Receives the official PackageInstaller result for one interactive package operation. */
 class PackageInstallerStatusReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val pendingResult = goAsync()
@@ -38,8 +38,8 @@ class PackageInstallerStatusReceiver : BroadcastReceiver() {
                     store.complete(
                         executionId,
                         "failed",
-                        "PACKAGE_UNINSTALL_FAILED",
-                        "Android did not provide an uninstall confirmation activity",
+                        failureCode(record),
+                        "Android did not provide a ${operationName(record)} confirmation activity",
                         result(record.packageName, status, systemMessage),
                     )
                 } else {
@@ -51,14 +51,31 @@ class PackageInstallerStatusReceiver : BroadcastReceiver() {
                             executionId,
                             "failed",
                             "CAPABILITY_UNAVAILABLE",
-                            "Could not show Android's uninstall confirmation: ${error.javaClass.simpleName}",
+                            "Could not show Android's ${operationName(record)} confirmation: ${error.javaClass.simpleName}",
                             result(record.packageName, status, systemMessage),
                         )
                     }
                 }
             }
             PackageInstaller.STATUS_SUCCESS -> {
-                if (isPackageInstalled(context.packageManager, record.packageName)) {
+                if (record.kind == "app.install") {
+                    val verification = verifyInstalledVersion(context.packageManager, record)
+                    if (verification == null) {
+                        store.complete(
+                            executionId,
+                            "succeeded",
+                            result = result(record.packageName, status, systemMessage).put("verified_installed_version", true),
+                        )
+                    } else {
+                        store.complete(
+                            executionId,
+                            "failed",
+                            "PACKAGE_INSTALL_VERIFICATION_FAILED",
+                            verification,
+                            result(record.packageName, status, systemMessage).put("verified_installed_version", false),
+                        )
+                    }
+                } else if (isPackageInstalled(context.packageManager, record.packageName)) {
                     store.complete(
                         executionId,
                         "failed",
@@ -78,13 +95,13 @@ class PackageInstallerStatusReceiver : BroadcastReceiver() {
                 executionId,
                 "cancelled",
                 "USER_CANCELLED",
-                systemMessage ?: "The Android uninstall confirmation was cancelled",
+                systemMessage ?: "The Android ${operationName(record)} confirmation was cancelled",
                 result(record.packageName, status, systemMessage),
             )
             else -> store.complete(
                 executionId,
                 "failed",
-                "PACKAGE_UNINSTALL_FAILED",
+                failureCode(record),
                 systemMessage ?: "Android package installer returned status $status",
                 result(record.packageName, status, systemMessage),
             )
@@ -114,6 +131,26 @@ class PackageInstallerStatusReceiver : BroadcastReceiver() {
     } catch (_: PackageManager.NameNotFoundException) {
         false
     }
+
+    @Suppress("DEPRECATION")
+    private fun verifyInstalledVersion(packageManager: PackageManager, record: AgentTaskRecord): String? = try {
+        val info = if (Build.VERSION.SDK_INT >= 33) {
+            packageManager.getPackageInfo(record.packageName, PackageManager.PackageInfoFlags.of(0L))
+        } else {
+            packageManager.getPackageInfo(record.packageName, 0)
+        }
+        when {
+            info.versionName != record.versionName -> "Android reported success but versionName does not match the expected APK"
+            info.longVersionCode != record.versionCode -> "Android reported success but versionCode does not match the expected APK"
+            else -> null
+        }
+    } catch (_: PackageManager.NameNotFoundException) {
+        "Android reported success but the installed package was not found"
+    }
+
+    private fun operationName(record: AgentTaskRecord): String = if (record.kind == "app.install") "install" else "uninstall"
+
+    private fun failureCode(record: AgentTaskRecord): String = if (record.kind == "app.install") "PACKAGE_INSTALL_FAILED" else "PACKAGE_UNINSTALL_FAILED"
 
     private fun result(packageName: String, status: Int, systemMessage: String?) = org.json.JSONObject().apply {
         put("package_name", packageName)

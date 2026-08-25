@@ -81,13 +81,15 @@ class MainWindow(QMainWindow):
             agent_log_service or AgentLogService(database),
             active_device_events,
         )
-        self.artifact_page = ArtifactPage(artifact_service or ArtifactService(database, Path("data/artifacts")))
-        active_task_service = task_service or TaskService(database)
+        active_artifact_service = artifact_service or ArtifactService(database, Path("data/artifacts"))
+        self.artifact_page = ArtifactPage(active_artifact_service)
+        active_task_service = task_service or TaskService(database, artifact_provider=active_artifact_service.provider())
         self.task_page = TaskPage(
             DeviceQueryService(database),
             active_task_service,
             active_device_events,
             task_events or active_task_service.events,
+            active_artifact_service,
         )
         tabs.addTab(self.device_page, "设备")
         tabs.addTab(self.pairing_page, "配对")
@@ -141,14 +143,16 @@ async def run(
     agent_log_service = AgentLogService(database)
     artifact_service = ArtifactService(database, database_path.parent / "artifacts")
     task_events = TaskStateEvents()
-    task_service = TaskService(database, events=task_events)
+    artifact_provider = artifact_service.provider()
+    task_service = TaskService(database, artifact_provider=artifact_provider, events=task_events)
     control_core = ControlCore(database, device_events, inventory_service, configuration_service, agent_log_service, task_service)
     await control_core.reconcile_after_gateway_restart()
     gateway_stop = asyncio.Event()
-    gateway = WebSocketGateway(control_core, pairing_service, provisioning_broker, task_service)
+    gateway = WebSocketGateway(control_core, pairing_service, provisioning_broker, task_service, artifact_provider)
     inventory_service.set_collection_sender(gateway.request_inventory)
     configuration_service.set_sender(gateway.send_configuration)
     task_service.set_sender(gateway.dispatch_task)
+    task_service.set_artifact_sender(gateway.deliver_artifact)
     gateway_task = asyncio.create_task(
         gateway.serve(
             bind_host, port, _build_tls_context(certificate.server_certificate_path, certificate.server_private_key_path), gateway_stop

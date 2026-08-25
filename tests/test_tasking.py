@@ -1,16 +1,19 @@
+import base64
 import json
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
 from uuid import uuid4
 
 from ahrc.control import ControlCore, Session
+from ahrc.artifacts import ApkMetadata, ArtifactRecord
 from ahrc.database import Database
 from ahrc.errors import VALIDATION_FAILED, ProtocolError
 from ahrc.gateway import WebSocketGateway
 from ahrc.pairing import PairingService
 from ahrc.provisioning import ProvisioningBroker
-from ahrc.protocol import Envelope
+from ahrc.protocol import Envelope, MAX_MESSAGE_BYTES
 from ahrc.tasking import TaskExecution, TaskService
 
 
@@ -36,6 +39,21 @@ class _FakeWebSocket:
 
     async def send(self, value):
         self.sent.append(value)
+
+
+class _MemoryArtifactProvider:
+    def __init__(self, record: ArtifactRecord, content: bytes):
+        self.record = record
+        self.content = content
+
+    async def get(self, artifact_id: str):
+        return self.record if artifact_id == self.record.artifact_id else None
+
+    async def iter_chunks(self, artifact_id: str, chunk_size: int = 256 * 1024):
+        if artifact_id != self.record.artifact_id:
+            return
+        for offset in range(0, len(self.content), chunk_size):
+            yield self.content[offset : offset + chunk_size]
 
 
 class TaskingTests(unittest.IsolatedAsyncioTestCase):
@@ -236,6 +254,84 @@ class TaskingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message["device_id"], device.device_id)
         self.assertEqual(message["request_id"], execution.request_id)
         self.assertEqual(message["payload"], execution.dispatch_payload())
+
+    async def test_install_uses_immutable_artifact_parameters_and_bounded_ordered_chunks(self):
+        device, session = await self._device("install")
+        content = (b"apk-payload-" * 17_000) + b"end"
+        artifact = ArtifactRecord(
+            artifact_id=str(uuid4()),
+            artifact_type="apk",
+            sha256=hashlib.sha256(content).hexdigest(),
+            size_bytes=len(content),
+            relative_path="sha256/test.apk",
+            metadata=ApkMetadata("com.example.install", "2.3.4", 234, "d" * 64, "Example Install"),
+            status="ready",
+            created_at="2026-08-25T12:00:00Z",
+        )
+        provider = _MemoryArtifactProvider(artifact, content)
+        self.tasks.set_artifact_provider(provider)
+        gateway = WebSocketGateway(self.core, self.pairing, ProvisioningBroker(), self.tasks, provider)
+        socket = _FakeWebSocket()
+        gateway._active_sessions[device.device_id] = (session, socket)
+        self.tasks.set_artifact_sender(gateway.deliver_artifact)
+
+        summary = await self.tasks.create_app_install([device.device_id], artifact.artifact_id)
+        execution = self.sent[-1]
+        self.assertEqual(execution.kind, "app.install")
+        self.assertEqual(execution.parameters, {
+            "artifact_id": artifact.artifact_id,
+            "sha256": artifact.sha256,
+            "size_bytes": len(content),
+            "package_name": "com.example.install",
+            "version_name": "2.3.4",
+            "version_code": 234,
+            "certificate_sha256": "d" * 64,
+        })
+
+        await self.core.receive(
+            session,
+            envelope(
+                "task.accepted",
+                device.device_id,
+                execution.request_id,
+                {
+                    "task_id": summary.task_id,
+                    "execution_id": execution.execution_id,
+                    "idempotency_key": execution.idempotency_key,
+                    "accepted_at": "2026-08-25T12:01:00Z",
+                },
+            ),
+        )
+        messages = [json.loads(value) for value in socket.sent]
+        self.assertEqual(messages[0]["type"], "artifact.transfer.start")
+        self.assertEqual(messages[-1]["type"], "artifact.transfer.complete")
+        self.assertTrue(all(len(value.encode("utf-8")) <= MAX_MESSAGE_BYTES for value in socket.sent))
+        chunks = [message for message in messages if message["type"] == "artifact.transfer.chunk"]
+        self.assertEqual([item["payload"]["sequence"] for item in chunks], list(range(len(chunks))))
+        transferred = b"".join(base64.b64decode(item["payload"]["data_base64"]) for item in chunks)
+        self.assertEqual(transferred, content)
+
+        acknowledged = await self.core.receive(
+            session,
+            envelope(
+                "artifact.transfer.ack",
+                device.device_id,
+                execution.request_id,
+                {
+                    "task_id": summary.task_id,
+                    "execution_id": execution.execution_id,
+                    "artifact_id": artifact.artifact_id,
+                    "sha256": artifact.sha256,
+                    "size_bytes": len(content),
+                    "received_at": "2026-08-25T12:01:05Z",
+                },
+            ),
+        )
+        self.assertEqual(acknowledged.payload["execution_id"], execution.execution_id)
+        event = await self.database.fetchone(
+            "SELECT event_type FROM task_events WHERE execution_id=? ORDER BY sequence DESC LIMIT 1", (execution.execution_id,)
+        )
+        self.assertEqual(event["event_type"], "artifact_transfer_verified")
 
 
 async def _false():

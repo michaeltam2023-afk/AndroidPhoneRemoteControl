@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID, uuid4
 
+from .artifacts import ArtifactProvider
 from .database import Database
 from .errors import DEVICE_OFFLINE, VALIDATION_FAILED, ProtocolError
 from .protocol import parse_utc_timestamp, utc_iso
@@ -18,7 +19,9 @@ from .task_events import TaskStateChanged, TaskStateEvents
 
 
 TaskSender = Callable[["TaskExecution"], Awaitable[bool]]
+ArtifactSender = Callable[["TaskExecution"], Awaitable[bool]]
 TASK_KIND_APP_UNINSTALL = "app.uninstall"
+TASK_KIND_APP_INSTALL = "app.install"
 ACTIVE_STATUSES = frozenset({"dispatched", "accepted", "running", "awaiting_user_confirmation"})
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "timed_out"})
 PACKAGE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
@@ -125,6 +128,32 @@ def parse_task_completed(payload: dict[str, Any]) -> tuple[str, str, str, str, s
     return task_id, execution_id, status, completed_at, code, message, result
 
 
+def parse_artifact_transfer_ack(payload: dict[str, Any]) -> tuple[str, str, str, str, int, str]:
+    """Validate the Agent receipt for a fully verified APK transfer."""
+    task_id = _uuid(payload.get("task_id"), "artifact.transfer.ack task_id")
+    execution_id = _uuid(payload.get("execution_id"), "artifact.transfer.ack execution_id")
+    artifact_id = _uuid(payload.get("artifact_id"), "artifact.transfer.ack artifact_id")
+    sha256 = _sha256(payload.get("sha256"), "artifact.transfer.ack sha256")
+    size_bytes = _size_bytes(payload.get("size_bytes"), "artifact.transfer.ack size_bytes")
+    received_at = parse_utc_timestamp(payload.get("received_at"), "artifact.transfer.ack received_at")
+    return task_id, execution_id, artifact_id, sha256, size_bytes, received_at
+
+
+def parse_artifact_transfer_failed(payload: dict[str, Any]) -> tuple[str, str, str, str, str, str]:
+    """Validate a structured transfer error without accepting APK content."""
+    task_id = _uuid(payload.get("task_id"), "artifact.transfer.failed task_id")
+    execution_id = _uuid(payload.get("execution_id"), "artifact.transfer.failed execution_id")
+    artifact_id = _uuid(payload.get("artifact_id"), "artifact.transfer.failed artifact_id")
+    code = payload.get("error_code")
+    message = payload.get("error_message")
+    if not isinstance(code, str) or not ERROR_CODE_RE.fullmatch(code):
+        raise ProtocolError(VALIDATION_FAILED, "artifact.transfer.failed error_code is invalid")
+    if not isinstance(message, str) or not message.strip() or len(message) > 4_096:
+        raise ProtocolError(VALIDATION_FAILED, "artifact.transfer.failed error_message is invalid")
+    failed_at = parse_utc_timestamp(payload.get("failed_at"), "artifact.transfer.failed failed_at")
+    return task_id, execution_id, artifact_id, code, message.strip(), failed_at
+
+
 class TaskService:
     """Serializes durable task creation, dispatch and Agent lifecycle reports."""
 
@@ -132,6 +161,8 @@ class TaskService:
         self,
         database: Database,
         sender: TaskSender | None = None,
+        artifact_provider: ArtifactProvider | None = None,
+        artifact_sender: ArtifactSender | None = None,
         events: TaskStateEvents | None = None,
         global_concurrency: int = 3,
     ) -> None:
@@ -139,12 +170,20 @@ class TaskService:
             raise ValueError("global_concurrency must be between 1 and 10")
         self.database = database
         self.sender = sender
+        self.artifact_provider = artifact_provider
+        self.artifact_sender = artifact_sender
         self.events = events or TaskStateEvents()
         self.global_concurrency = global_concurrency
         self._dispatch_lock = asyncio.Lock()
 
     def set_sender(self, sender: TaskSender) -> None:
         self.sender = sender
+
+    def set_artifact_provider(self, provider: ArtifactProvider) -> None:
+        self.artifact_provider = provider
+
+    def set_artifact_sender(self, sender: ArtifactSender) -> None:
+        self.artifact_sender = sender
 
     async def reconcile_after_gateway_restart(self) -> None:
         """Return unacknowledged dispatches to the durable queue after a PC restart."""
@@ -164,6 +203,40 @@ class TaskService:
             lambda connection: self._create_uninstall(connection, task_id, request_id, targets, safe_package, timeout_seconds, now)
         )
         await self._audit(request_id, "task.create", task_id, "accepted", {"kind": TASK_KIND_APP_UNINSTALL, "target_count": len(targets)})
+        self.events.publish(TaskStateChanged(task_id, None, "queued", "created"))
+        await self.dispatch_available()
+        return await self.get_summary(task_id) or summary
+
+    async def create_app_install(self, device_ids: Sequence[str], artifact_id: str, timeout_seconds: int = 600) -> TaskSummary:
+        """Create an install task from one ready, content-addressed APK artifact.
+
+        The operator supplies only the artifact identifier.  All package and
+        integrity fields are read from P3-A's trusted record so a GUI value can
+        never silently diverge from the bytes delivered to an Agent.
+        """
+        targets = _device_ids(device_ids)
+        safe_artifact_id = _uuid(artifact_id, "artifact_id")
+        if not 30 <= timeout_seconds <= 3_600:
+            raise ProtocolError(VALIDATION_FAILED, "task timeout_seconds must be between 30 and 3600")
+        if self.artifact_provider is None:
+            raise ProtocolError(VALIDATION_FAILED, "APK artifact delivery is not configured")
+        artifact = await self.artifact_provider.get(safe_artifact_id)
+        if artifact is None or artifact.artifact_type != "apk" or artifact.status != "ready":
+            raise ProtocolError(VALIDATION_FAILED, "APK artifact does not exist or is not ready")
+        parameters = _install_parameters_from_artifact(artifact)
+        task_id = str(uuid4())
+        request_id = str(uuid4())
+        now = utc_iso()
+        summary = await self.database.transaction(
+            lambda connection: self._create_install(connection, task_id, request_id, targets, parameters, timeout_seconds, now)
+        )
+        await self._audit(
+            request_id,
+            "task.create",
+            task_id,
+            "accepted",
+            {"kind": TASK_KIND_APP_INSTALL, "target_count": len(targets), "artifact_id": safe_artifact_id, "sha256": parameters["sha256"]},
+        )
         self.events.publish(TaskStateChanged(task_id, None, "queued", "created"))
         await self.dispatch_available()
         return await self.get_summary(task_id) or summary
@@ -197,6 +270,15 @@ class TaskService:
             lambda connection: self._record_accepted(connection, device_id, request_id, task_id, execution_id, idempotency_key, accepted_at)
         )
         self.events.publish(TaskStateChanged(task_id, execution_id, execution.status, "accepted"))
+        # A delivery starts only after the Agent has persisted and acknowledged
+        # its execution identity.  This also makes reconnect replay safe: a
+        # repeated accepted receipt restarts a deterministic transfer rather
+        # than relying on an interrupted in-memory byte stream.
+        if execution.kind == TASK_KIND_APP_INSTALL and execution.status not in TERMINAL_STATUSES and self.artifact_sender is not None:
+            delivered = await self.artifact_sender(execution)
+            self.events.publish(
+                TaskStateChanged(task_id, execution_id, execution.status, "artifact_delivery_sent" if delivered else "artifact_delivery_deferred")
+            )
         return execution
 
     async def record_progress(self, device_id: str, request_id: str, payload: dict[str, Any]) -> TaskExecution:
@@ -216,6 +298,28 @@ class TaskService:
         )
         self.events.publish(TaskStateChanged(task_id, execution_id, status, "completed"))
         await self.dispatch_available()
+        return execution
+
+    async def record_artifact_transfer_ack(self, device_id: str, request_id: str, payload: dict[str, Any]) -> TaskExecution:
+        task_id, execution_id, artifact_id, sha256, size_bytes, received_at = parse_artifact_transfer_ack(payload)
+        execution = await self.database.transaction(
+            lambda connection: self._record_artifact_transfer_event(
+                connection, device_id, request_id, task_id, execution_id, artifact_id, received_at,
+                "artifact_transfer_verified", "INFO", {"sha256": sha256, "size_bytes": size_bytes},
+            )
+        )
+        self.events.publish(TaskStateChanged(task_id, execution_id, execution.status, "artifact_transfer_verified"))
+        return execution
+
+    async def record_artifact_transfer_failed(self, device_id: str, request_id: str, payload: dict[str, Any]) -> TaskExecution:
+        task_id, execution_id, artifact_id, code, message, failed_at = parse_artifact_transfer_failed(payload)
+        execution = await self.database.transaction(
+            lambda connection: self._record_artifact_transfer_event(
+                connection, device_id, request_id, task_id, execution_id, artifact_id, failed_at,
+                "artifact_transfer_failed", "WARNING", {"error_code": code, "error_message": message},
+            )
+        )
+        self.events.publish(TaskStateChanged(task_id, execution_id, execution.status, "artifact_transfer_failed"))
         return execution
 
     async def list_summaries(self, limit: int = 200) -> list[TaskSummary]:
@@ -259,6 +363,36 @@ class TaskService:
             )
             self._append_event(connection, execution_id, now, "INFO", "queued", {"package_name": package_name})
         return TaskSummary(task_id, TASK_KIND_APP_UNINSTALL, "queued", request_id, parameters, timeout_seconds, now, len(device_ids), len(device_ids), 0, 0, 0, 0)
+
+    def _create_install(
+        self, connection: sqlite3.Connection, task_id: str, request_id: str, device_ids: list[str], parameters: dict[str, Any], timeout_seconds: int, now: str
+    ) -> TaskSummary:
+        found = connection.execute(
+            f"SELECT device_id FROM devices WHERE device_id IN ({','.join('?' for _ in device_ids)})", device_ids
+        ).fetchall()
+        if len(found) != len(device_ids):
+            raise ProtocolError(VALIDATION_FAILED, "one or more task target devices do not exist")
+        connection.execute(
+            """INSERT INTO tasks
+               (task_id, organization_id, kind, parameters_json, request_id, status, timeout_seconds, max_attempts, created_by, created_at, updated_at)
+               VALUES (?, NULL, ?, ?, ?, 'queued', ?, 1, 'local_operator', ?, ?)""",
+            (task_id, TASK_KIND_APP_INSTALL, json.dumps(parameters, separators=(",", ":")), request_id, timeout_seconds, now, now),
+        )
+        for device_id in device_ids:
+            execution_id = str(uuid4())
+            idempotency_key = str(uuid4())
+            connection.execute(
+                """INSERT INTO task_executions
+                   (execution_id, task_id, device_id, status, idempotency_key, attempt_count, dispatched_at,
+                    accepted_at, started_at, finished_at, error_code, error_message, result_json, created_at, updated_at)
+                   VALUES (?, ?, ?, 'queued', ?, 0, NULL, NULL, NULL, NULL, NULL, NULL, '{}', ?, ?)""",
+                (execution_id, task_id, device_id, idempotency_key, now, now),
+            )
+            self._append_event(
+                connection, execution_id, now, "INFO", "queued",
+                {"artifact_id": parameters["artifact_id"], "package_name": parameters["package_name"], "sha256": parameters["sha256"]},
+            )
+        return TaskSummary(task_id, TASK_KIND_APP_INSTALL, "queued", request_id, parameters, timeout_seconds, now, len(device_ids), len(device_ids), 0, 0, 0, 0)
 
     def _requeue_unacknowledged_dispatches(self, connection: sqlite3.Connection) -> list[tuple[str, str]]:
         rows = connection.execute("SELECT task_id, execution_id FROM task_executions WHERE status='dispatched'").fetchall()
@@ -386,6 +520,16 @@ class TaskService:
         self._recompute_task_status(connection, task_id, now)
         return self._require_execution(connection, device_id, request_id, task_id, execution_id)
 
+    def _record_artifact_transfer_event(
+        self, connection: sqlite3.Connection, device_id: str, request_id: str, task_id: str, execution_id: str,
+        artifact_id: str, occurred_at: str, event_type: str, level: str, content: dict[str, Any],
+    ) -> TaskExecution:
+        execution = self._require_execution(connection, device_id, request_id, task_id, execution_id)
+        if execution.kind != TASK_KIND_APP_INSTALL or execution.parameters.get("artifact_id") != artifact_id:
+            raise ProtocolError(VALIDATION_FAILED, "artifact transfer message does not match an install execution")
+        self._append_event(connection, execution_id, occurred_at, level, event_type, content)
+        return execution
+
     def _require_execution(self, connection: sqlite3.Connection, device_id: str, request_id: str, task_id: str, execution_id: str) -> TaskExecution:
         row = connection.execute(_EXECUTION_SELECT + " WHERE e.execution_id=?", (execution_id,)).fetchone()
         if row is None or row["task_id"] != task_id or row["device_id"] != device_id or row["request_id"] != request_id:
@@ -468,6 +612,40 @@ def _package_name(value: object) -> str:
     if not isinstance(value, str) or not PACKAGE_NAME_RE.fullmatch(value) or len(value) > 255:
         raise ProtocolError(VALIDATION_FAILED, "package_name is invalid")
     return value
+
+
+def _sha256(value: object, field_name: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ProtocolError(VALIDATION_FAILED, f"{field_name} is invalid")
+    return value
+
+
+def _size_bytes(value: object, field_name: str) -> int:
+    # bool is an int subclass, but it is never a valid artifact size.
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 2**63 - 1:
+        raise ProtocolError(VALIDATION_FAILED, f"{field_name} is invalid")
+    return value
+
+
+def _install_parameters_from_artifact(artifact: Any) -> dict[str, Any]:
+    """Return the single install parameter shape used on disk and on WSS."""
+    metadata = artifact.metadata
+    package_name = _package_name(metadata.package_name)
+    version_name = metadata.version_name
+    if not isinstance(version_name, str) or not version_name.strip() or len(version_name) > 255:
+        raise ProtocolError(VALIDATION_FAILED, "APK version_name is invalid")
+    version_code = metadata.version_code
+    if isinstance(version_code, bool) or not isinstance(version_code, int) or not 0 <= version_code <= 2**63 - 1:
+        raise ProtocolError(VALIDATION_FAILED, "APK version_code is invalid")
+    return {
+        "artifact_id": _uuid(artifact.artifact_id, "artifact_id"),
+        "sha256": _sha256(artifact.sha256, "APK sha256"),
+        "size_bytes": _size_bytes(artifact.size_bytes, "APK size_bytes"),
+        "package_name": package_name,
+        "version_name": version_name.strip(),
+        "version_code": version_code,
+        "certificate_sha256": _sha256(metadata.certificate_sha256, "APK certificate_sha256"),
+    }
 
 
 _EXECUTION_SELECT = """SELECT e.execution_id, e.task_id, e.device_id, t.request_id, t.kind, t.parameters_json,

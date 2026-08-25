@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import hashlib
 import logging
 import ssl
 import tomllib
@@ -14,6 +16,7 @@ from uuid import uuid4
 from loguru import logger
 from websockets.exceptions import ConnectionClosed
 
+from .artifacts import ArtifactProvider, ArtifactService
 from .certificates import CertificateStore
 from .configuration import AgentConfiguration
 from .control import ControlCore, Session
@@ -29,6 +32,7 @@ from .task_events import TaskStateEvents
 from .tasking import TaskExecution, TaskService
 
 LOGGER = logging.getLogger(__name__)
+ARTIFACT_TRANSFER_CHUNK_BYTES = 180 * 1024
 
 
 class _AbortedHandshakeFilter(logging.Filter):
@@ -52,13 +56,19 @@ class _AbortedHandshakeFilter(logging.Filter):
 
 class WebSocketGateway:
     def __init__(
-        self, core: ControlCore, pairing_service: PairingService, provisioning_broker: ProvisioningBroker, task_service: TaskService | None = None
+        self,
+        core: ControlCore,
+        pairing_service: PairingService,
+        provisioning_broker: ProvisioningBroker,
+        task_service: TaskService | None = None,
+        artifact_provider: ArtifactProvider | None = None,
     ) -> None:
         self.core = core
         self.pairing_service = pairing_service
         self.provisioning_broker = provisioning_broker
         self._active_sessions: dict[str, tuple[Session, Any]] = {}
         self.task_service = task_service
+        self.artifact_provider = artifact_provider
 
     async def handle_connection(self, websocket: Any) -> None:
         session: Session | None = None
@@ -222,6 +232,124 @@ class WebSocketGateway:
         )
         return True
 
+    async def deliver_artifact(self, execution: TaskExecution) -> bool:
+        """Stream one accepted install artifact in bounded JSON WSS messages.
+
+        Artifact bytes never travel in the task-dispatch packet.  The Agent
+        first durably accepts its task identity; only then do we send a start
+        manifest, sequential Base64 chunks, and a completion marker.  Each
+        individual envelope is checked against the protocol's 256 KiB limit.
+        """
+        if execution.kind != "app.install" or self.artifact_provider is None:
+            return False
+        active = self._active_sessions.get(execution.device_id)
+        if active is None:
+            return False
+        session, websocket = active
+        parameters = execution.parameters
+        artifact_id = parameters.get("artifact_id")
+        if not isinstance(artifact_id, str):
+            logger.error("install execution has no artifact id: execution_id={}", execution.execution_id)
+            return False
+        artifact = await self.artifact_provider.get(artifact_id)
+        if artifact is None or not self._artifact_matches_execution(artifact, parameters):
+            logger.error("install artifact no longer matches task: execution_id={}, artifact_id={}", execution.execution_id, artifact_id)
+            return False
+        total_chunks = (artifact.size_bytes + ARTIFACT_TRANSFER_CHUNK_BYTES - 1) // ARTIFACT_TRANSFER_CHUNK_BYTES
+
+        async def send_transfer(message_type: str, payload: dict[str, Any]) -> bool:
+            message = Envelope(
+                protocol_version=PROTOCOL_VERSION,
+                message_id=str(uuid4()),
+                type=message_type,
+                sent_at=utc_iso(),
+                request_id=execution.request_id,
+                payload=payload,
+                device_id=execution.device_id,
+            )
+            encoded = message.to_json()
+            if len(encoded.encode("utf-8")) > MAX_MESSAGE_BYTES:
+                logger.error(
+                    "artifact transfer envelope exceeds limit: type={}, execution_id={}, bytes={}",
+                    message_type, execution.execution_id, len(encoded.encode("utf-8")),
+                )
+                return False
+            try:
+                await websocket.send(encoded)
+                return True
+            except ConnectionClosed:
+                if self._active_sessions.get(execution.device_id, (None, None))[0] == session:
+                    self._active_sessions.pop(execution.device_id, None)
+                return False
+
+        start = {
+            "task_id": execution.task_id,
+            "execution_id": execution.execution_id,
+            **parameters,
+            "chunk_size": ARTIFACT_TRANSFER_CHUNK_BYTES,
+            "total_chunks": total_chunks,
+        }
+        if not await send_transfer("artifact.transfer.start", start):
+            return False
+        digest = hashlib.sha256()
+        sent_bytes = 0
+        sequence = 0
+        try:
+            async for chunk in self.artifact_provider.iter_chunks(artifact_id, ARTIFACT_TRANSFER_CHUNK_BYTES):
+                if not chunk or len(chunk) > ARTIFACT_TRANSFER_CHUNK_BYTES:
+                    logger.error("artifact provider yielded invalid chunk: execution_id={}", execution.execution_id)
+                    return False
+                digest.update(chunk)
+                sent_bytes += len(chunk)
+                payload = {
+                    "task_id": execution.task_id,
+                    "execution_id": execution.execution_id,
+                    "artifact_id": artifact_id,
+                    "sha256": artifact.sha256,
+                    "sequence": sequence,
+                    "total_chunks": total_chunks,
+                    "data_base64": base64.b64encode(chunk).decode("ascii"),
+                }
+                if not await send_transfer("artifact.transfer.chunk", payload):
+                    return False
+                sequence += 1
+        except Exception:
+            logger.exception("could not read artifact for delivery: execution_id={}", execution.execution_id)
+            return False
+        if sequence != total_chunks or sent_bytes != artifact.size_bytes or digest.hexdigest() != artifact.sha256:
+            logger.error("artifact source integrity check failed during delivery: execution_id={}", execution.execution_id)
+            return False
+        complete = {
+            "task_id": execution.task_id,
+            "execution_id": execution.execution_id,
+            "artifact_id": artifact_id,
+            "sha256": artifact.sha256,
+            "size_bytes": artifact.size_bytes,
+            "total_chunks": total_chunks,
+        }
+        if not await send_transfer("artifact.transfer.complete", complete):
+            return False
+        logger.info(
+            "APK artifact delivered: task_id={}, execution_id={}, device_id={}, artifact_id={}, chunks={}",
+            execution.task_id, execution.execution_id, execution.device_id, artifact_id, total_chunks,
+        )
+        return True
+
+    @staticmethod
+    def _artifact_matches_execution(artifact: Any, parameters: dict[str, Any]) -> bool:
+        metadata = artifact.metadata
+        return (
+            artifact.artifact_type == "apk"
+            and artifact.status == "ready"
+            and artifact.artifact_id == parameters.get("artifact_id")
+            and artifact.sha256 == parameters.get("sha256")
+            and artifact.size_bytes == parameters.get("size_bytes")
+            and metadata.package_name == parameters.get("package_name")
+            and metadata.version_name == parameters.get("version_name")
+            and metadata.version_code == parameters.get("version_code")
+            and metadata.certificate_sha256 == parameters.get("certificate_sha256")
+        )
+
     async def serve(self, host: str, port: int, tls_context: ssl.SSLContext, stop_event: asyncio.Event | None = None) -> None:
         try:
             from websockets.asyncio.server import serve
@@ -292,12 +420,15 @@ async def _run(args: argparse.Namespace) -> None:
     broker = ProvisioningBroker()
     device_events = DeviceStateEvents()
     pairing_service = PairingService(database, broker, device_events)
-    task_service = TaskService(database, events=TaskStateEvents())
+    artifact_service = ArtifactService(database, args.database.parent / "artifacts")
+    artifact_provider = artifact_service.provider()
+    task_service = TaskService(database, artifact_provider=artifact_provider, events=TaskStateEvents())
     control_core = ControlCore(database, device_events, task_service=task_service)
     await control_core.reconcile_after_gateway_restart()
     try:
-        gateway = WebSocketGateway(control_core, pairing_service, broker, task_service)
+        gateway = WebSocketGateway(control_core, pairing_service, broker, task_service, artifact_provider)
         task_service.set_sender(gateway.dispatch_task)
+        task_service.set_artifact_sender(gateway.deliver_artifact)
         await gateway.serve(args.host, args.port, _build_tls_context(certificate.server_certificate_path, certificate.server_private_key_path))
     finally:
         await database.close()
