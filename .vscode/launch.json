@@ -1,0 +1,23 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "调试 AHRC 控制台",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "ahrc.gui.app",
+      "cwd": "${workspaceFolder}",
+      "args": [
+        "--database",
+        "${workspaceFolder}/data/ahrc.sqlite3",
+        "--advertise-host",
+        "192.168.20.113"
+      ],
+      "env": {
+        "PYTHONPATH": "${workspaceFolder}/src"
+      },
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ]
+}

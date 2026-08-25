@@ -19,6 +19,28 @@
 
 工程以 `compileSdk = 37` 构建、以 `targetSdk = 35` 运行，且仍保持 `minSdk = 28`（Android 9）。工程使用 AGP 9.1.1 与 Gradle 9.3.1，兼容仅安装 API 36/37 的开发环境；`targetSdk` 维持在 35，避免在 P0 阶段引入未在目标机型验证的 Android 16 行为变化。构建后在设备上安装 `app` 变体。首次使用时，控制端应以手机可达的地址启动：
 
+### 本地一键构建
+
+使用以下命令构建 Debug APK：
+
+```powershell
+./build.bat
+# 或直接执行 PowerShell 脚本：
+./scripts/build.ps1
+```
+
+脚本优先读取与本文件同目录的 `build.local.psd1`，未设置的值才读取系统环境变量。首次配置可复制示例文件：
+
+```powershell
+Copy-Item ./build.local.psd1.example ./build.local.psd1
+```
+
+在 `build.local.psd1` 中填写 `JAVA_HOME` 与 `ANDROID_SDK_ROOT`；该本地文件已被 Git 忽略，不会提交。脚本会校验 JDK、API 37 平台与 Gradle Wrapper，并输出 APK 的绝对路径。需要清理后构建时使用 `./scripts/build.ps1 -Clean`；离线构建使用 `-Offline`。如必须经本地代理下载 Gradle 依赖，可在本地配置填写 `GRADLE_PROXY_HOST` 与 `GRADLE_PROXY_PORT`。`-Variant Release` 可生成未签名的 Release APK；正式分发前仍须配置专用签名密钥。
+
+### GitHub 自动构建
+
+仓库内的 `.github/workflows/android-agent-debug.yml` 在修改 `android-agent/` 时自动执行，也可在 Actions 页面手动触发。工作流在 Ubuntu 上安装 JDK 17、Android Platform 37、Build Tools 36.0.0，并复用同一个 `scripts/build.ps1` 构建；完成后会上传 `ahrc-agent-debug-apk` 制品。
+
 ```powershell
 ahrc-console --advertise-host 192.168.1.20
 ```
