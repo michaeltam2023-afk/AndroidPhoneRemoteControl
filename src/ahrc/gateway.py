@@ -25,6 +25,8 @@ from .logging_config import configure_logging, load_logging_config
 from .pairing import PairingService
 from .provisioning import ProvisioningBroker
 from .protocol import Envelope, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, utc_iso
+from .task_events import TaskStateEvents
+from .tasking import TaskExecution, TaskService
 
 LOGGER = logging.getLogger(__name__)
 
@@ -49,11 +51,14 @@ class _AbortedHandshakeFilter(logging.Filter):
 
 
 class WebSocketGateway:
-    def __init__(self, core: ControlCore, pairing_service: PairingService, provisioning_broker: ProvisioningBroker) -> None:
+    def __init__(
+        self, core: ControlCore, pairing_service: PairingService, provisioning_broker: ProvisioningBroker, task_service: TaskService | None = None
+    ) -> None:
         self.core = core
         self.pairing_service = pairing_service
         self.provisioning_broker = provisioning_broker
         self._active_sessions: dict[str, tuple[Session, Any]] = {}
+        self.task_service = task_service
 
     async def handle_connection(self, websocket: Any) -> None:
         session: Session | None = None
@@ -74,6 +79,8 @@ class WebSocketGateway:
                         else:
                             session, response = await self.core.accept_hello(message, remote_address)
                             self._active_sessions[session.device_id] = (session, websocket)
+                            if self.task_service is not None:
+                                await self.task_service.dispatch_available()
                     else:
                         response = await self.core.receive(session, message)
                     if response is not None:
@@ -185,6 +192,36 @@ class WebSocketGateway:
         )
         return True
 
+    async def dispatch_task(self, execution: TaskExecution) -> bool:
+        """Deliver one scheduler-claimed execution to its authenticated device session."""
+        active = self._active_sessions.get(execution.device_id)
+        if active is None:
+            return False
+        session, websocket = active
+        message = Envelope(
+            protocol_version=PROTOCOL_VERSION,
+            message_id=str(uuid4()),
+            type="task.dispatch",
+            sent_at=utc_iso(),
+            request_id=execution.request_id,
+            payload=execution.dispatch_payload(),
+            device_id=execution.device_id,
+        )
+        try:
+            await websocket.send(message.to_json())
+        except ConnectionClosed:
+            if self._active_sessions.get(execution.device_id, (None, None))[0] == session:
+                self._active_sessions.pop(execution.device_id, None)
+            return False
+        logger.info(
+            "task dispatched: task_id={}, execution_id={}, device_id={}, kind={}",
+            execution.task_id,
+            execution.execution_id,
+            execution.device_id,
+            execution.kind,
+        )
+        return True
+
     async def serve(self, host: str, port: int, tls_context: ssl.SSLContext, stop_event: asyncio.Event | None = None) -> None:
         try:
             from websockets.asyncio.server import serve
@@ -255,10 +292,13 @@ async def _run(args: argparse.Namespace) -> None:
     broker = ProvisioningBroker()
     device_events = DeviceStateEvents()
     pairing_service = PairingService(database, broker, device_events)
-    control_core = ControlCore(database, device_events)
+    task_service = TaskService(database, events=TaskStateEvents())
+    control_core = ControlCore(database, device_events, task_service=task_service)
     await control_core.reconcile_after_gateway_restart()
     try:
-        await WebSocketGateway(control_core, pairing_service, broker).serve(args.host, args.port, _build_tls_context(certificate.server_certificate_path, certificate.server_private_key_path))
+        gateway = WebSocketGateway(control_core, pairing_service, broker, task_service)
+        task_service.set_sender(gateway.dispatch_task)
+        await gateway.serve(args.host, args.port, _build_tls_context(certificate.server_certificate_path, certificate.server_private_key_path))
     finally:
         await database.close()
 

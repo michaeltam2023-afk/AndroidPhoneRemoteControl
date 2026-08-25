@@ -151,6 +151,48 @@ CREATE TABLE IF NOT EXISTS artifacts (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    organization_id TEXT NULL,
+    kind TEXT NOT NULL,
+    parameters_json TEXT NOT NULL,
+    request_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL,
+    timeout_seconds INTEGER NOT NULL,
+    max_attempts INTEGER NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_executions (
+    execution_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    device_id TEXT NOT NULL REFERENCES devices(device_id),
+    status TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    dispatched_at TEXT NULL,
+    accepted_at TEXT NULL,
+    started_at TEXT NULL,
+    finished_at TEXT NULL,
+    error_code TEXT NULL,
+    error_message TEXT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (device_id, idempotency_key)
+);
+CREATE TABLE IF NOT EXISTS task_events (
+    event_id TEXT PRIMARY KEY,
+    execution_id TEXT NOT NULL REFERENCES task_executions(execution_id),
+    sequence INTEGER NOT NULL,
+    occurred_at TEXT NOT NULL,
+    level TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    content_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (execution_id, sequence)
+);
 CREATE INDEX IF NOT EXISTS idx_device_sessions_device ON device_sessions(device_id, connected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_request ON audit_events(request_id, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_device_snapshots_device ON device_snapshots(device_id, collected_at DESC);
@@ -160,6 +202,10 @@ CREATE INDEX IF NOT EXISTS idx_device_config_receipts_request ON device_config_r
 CREATE INDEX IF NOT EXISTS idx_agent_log_events_device_time ON agent_log_events(device_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_log_events_request ON agent_log_events(request_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_artifacts_type_created ON artifacts(artifact_type, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_task_executions_task ON task_executions(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_task_executions_device_status ON task_executions(device_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_task_events_execution ON task_events(execution_id, sequence);
 """
 
 T = TypeVar("T")

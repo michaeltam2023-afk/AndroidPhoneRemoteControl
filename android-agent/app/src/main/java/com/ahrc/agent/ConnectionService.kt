@@ -4,8 +4,12 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageInstaller
 import android.net.ConnectivityManager
 import android.net.ConnectivityManager.NetworkCallback
 import android.net.Network
@@ -13,6 +17,7 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,7 +47,14 @@ class ConnectionService : Service() {
     private val serviceStartedAt = Instant.now()
     private val configurationStore by lazy { ConfigurationStore(this) }
     private val agentLogBuffer by lazy { AgentLogBuffer(this) }
+    private val taskStore by lazy { AgentTaskStore(this) }
     private val pendingLogAcknowledgements = ConcurrentHashMap<String, Set<String>>()
+    private val taskStatusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val executionId = intent.getStringExtra(PackageInstallerStatusReceiver.EXTRA_EXECUTION_ID) ?: return
+            serviceScope.launch { reportStoredTask(executionId) }
+        }
+    }
 
     @Volatile
     private var activeWebSocket: WebSocket? = null
@@ -55,6 +67,12 @@ class ConnectionService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        ContextCompat.registerReceiver(
+            this,
+            taskStatusReceiver,
+            IntentFilter(ACTION_TASK_STATE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
         connectivityManager = getSystemService(ConnectivityManager::class.java)
         networkCallback = object : NetworkCallback() {
             override fun onAvailable(network: Network) = requestReconnect()
@@ -82,6 +100,7 @@ class ConnectionService : Service() {
     override fun onDestroy() {
         connectionJob?.cancel()
         requestReconnect()
+        unregisterReceiver(taskStatusReceiver)
         networkCallback?.let { callback -> connectivityManager?.unregisterNetworkCallback(callback) }
         networkCallback = null
         super.onDestroy()
@@ -138,6 +157,7 @@ class ConnectionService : Service() {
                     ),
                 )
                 serviceScope.launch {
+                    replayStoredTasks(webSocket, profile, closed)
                     flushLogs(webSocket, profile, closed)
                     while (closed.isActive) {
                         delay(LOG_UPLOAD_INTERVAL_MILLIS)
@@ -189,6 +209,14 @@ class ConnectionService : Service() {
                         val payload = message.optJSONObject("payload") ?: JSONObject()
                         serviceScope.launch {
                             applyConfiguration(webSocket, profile, requestId, payload, closed)
+                        }
+                    }
+                    "task.dispatch" -> {
+                        val requestId = message.optString("request_id")
+                        if (requestId.isBlank()) return
+                        val payload = message.optJSONObject("payload") ?: JSONObject()
+                        serviceScope.launch {
+                            receiveTaskDispatch(webSocket, profile, requestId, payload, closed)
                         }
                     }
                     "error" -> closed.complete(Unit)
@@ -333,6 +361,169 @@ class ConnectionService : Service() {
         }
     }
 
+    private fun receiveTaskDispatch(
+        webSocket: WebSocket,
+        profile: AgentProfile,
+        requestId: String,
+        payload: JSONObject,
+        closed: CompletableDeferred<Unit>,
+    ) {
+        val dispatch = runCatching { parseAppUninstallDispatch(payload) }.getOrElse { error ->
+            recordAgentLog(
+                "WARNING",
+                "task",
+                "TASK_DISPATCH_REJECTED",
+                "Task dispatch was rejected",
+                requestId,
+                JSONObject().put("exception_type", error.javaClass.simpleName),
+            )
+            flushLogsWhenThresholdReached(webSocket, profile, closed)
+            return
+        }
+        val existing = taskStore.findByIdempotencyKey(dispatch.idempotencyKey)
+        if (existing != null) {
+            if (existing.taskId != dispatch.taskId || existing.executionId != dispatch.executionId) {
+                recordAgentLog(
+                    "WARNING",
+                    "task",
+                    "TASK_IDEMPOTENCY_CONFLICT",
+                    "Task dispatch idempotency key conflicts with an existing execution",
+                    requestId,
+                )
+                return
+            }
+            sendTaskRecord(webSocket, profile, existing, closed)
+            return
+        }
+
+        val accepted = taskStore.create(dispatch, requestId)
+        sendTaskAccepted(webSocket, profile, accepted, closed)
+        if (accepted.packageName == packageName) {
+            val failed = taskStore.complete(
+                accepted.executionId,
+                "failed",
+                "AGENT_SELF_UNINSTALL_FORBIDDEN",
+                "The Agent cannot uninstall itself because it must report the task result",
+                JSONObject().put("package_name", accepted.packageName).put("phase", "validation"),
+            ) ?: return
+            sendTaskCompleted(webSocket, profile, failed, closed)
+            return
+        }
+        val running = taskStore.updateStatus(dispatch.executionId, "running") ?: return
+        sendTaskProgress(webSocket, profile, running, "已请求 Android 系统卸载", closed)
+        try {
+            requestSystemUninstall(running)
+            recordAgentLog(
+                "INFO",
+                "task",
+                "PACKAGE_UNINSTALL_REQUESTED",
+                "Android package installer uninstall request created",
+                running.requestId,
+                JSONObject().put("task_id", running.taskId).put("package_name", running.packageName),
+            )
+        } catch (error: Exception) {
+            val failed = taskStore.complete(
+                running.executionId,
+                "failed",
+                "PACKAGE_UNINSTALL_FAILED",
+                "Could not request Android uninstall: ${error.javaClass.simpleName}",
+                JSONObject().put("package_name", running.packageName).put("phase", "request"),
+            ) ?: return
+            sendTaskCompleted(webSocket, profile, failed, closed)
+        }
+    }
+
+    private fun requestSystemUninstall(record: AgentTaskRecord) {
+        val callback = Intent(this, PackageInstallerStatusReceiver::class.java)
+            .putExtra(PackageInstallerStatusReceiver.EXTRA_EXECUTION_ID, record.executionId)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+        val statusReceiver = PendingIntent.getBroadcast(this, record.executionId.hashCode(), callback, flags)
+        packageManager.packageInstaller.uninstall(record.packageName, statusReceiver.intentSender)
+    }
+
+    private fun replayStoredTasks(webSocket: WebSocket, profile: AgentProfile, closed: CompletableDeferred<Unit>) {
+        taskStore.records().forEach { record -> sendTaskRecord(webSocket, profile, record, closed) }
+    }
+
+    private fun reportStoredTask(executionId: String) {
+        val webSocket = activeWebSocket ?: return
+        val profile = activeProfile ?: return
+        val closed = activeCloseSignal ?: return
+        taskStore.findByExecutionId(executionId)?.let { record -> sendTaskRecord(webSocket, profile, record, closed) }
+    }
+
+    private fun sendTaskRecord(webSocket: WebSocket, profile: AgentProfile, record: AgentTaskRecord, closed: CompletableDeferred<Unit>) {
+        if (!sendTaskAccepted(webSocket, profile, record, closed)) return
+        when (record.status) {
+            "running", "awaiting_user_confirmation" -> sendTaskProgress(webSocket, profile, record, null, closed)
+            "succeeded", "failed", "cancelled" -> sendTaskCompleted(webSocket, profile, record, closed)
+        }
+    }
+
+    private fun sendTaskAccepted(webSocket: WebSocket, profile: AgentProfile, record: AgentTaskRecord, closed: CompletableDeferred<Unit>): Boolean =
+        sendTaskEnvelope(
+            webSocket,
+            profile,
+            "task.accepted",
+            JSONObject().apply {
+                put("task_id", record.taskId)
+                put("execution_id", record.executionId)
+                put("idempotency_key", record.idempotencyKey)
+                put("accepted_at", record.acceptedAt)
+            },
+            record.requestId,
+            closed,
+        )
+
+    private fun sendTaskProgress(
+        webSocket: WebSocket,
+        profile: AgentProfile,
+        record: AgentTaskRecord,
+        message: String?,
+        closed: CompletableDeferred<Unit>,
+    ): Boolean = sendTaskEnvelope(
+        webSocket,
+        profile,
+        "task.progress",
+        JSONObject().apply {
+            put("task_id", record.taskId)
+            put("execution_id", record.executionId)
+            put("state", record.status)
+            put("occurred_at", record.updatedAt)
+            if (message != null) put("message", message)
+        },
+        record.requestId,
+        closed,
+    )
+
+    private fun sendTaskCompleted(webSocket: WebSocket, profile: AgentProfile, record: AgentTaskRecord, closed: CompletableDeferred<Unit>): Boolean {
+        val payload = JSONObject().apply {
+            put("task_id", record.taskId)
+            put("execution_id", record.executionId)
+            put("status", record.status)
+            put("completed_at", record.completedAt ?: record.updatedAt)
+            if (record.status != "succeeded") {
+                put("error_code", record.errorCode ?: "PACKAGE_UNINSTALL_FAILED")
+                put("error_message", record.errorMessage ?: "Android package operation failed")
+            }
+            put("result", record.result)
+        }
+        return sendTaskEnvelope(webSocket, profile, "task.completed", payload, record.requestId, closed)
+    }
+
+    private fun sendTaskEnvelope(
+        webSocket: WebSocket,
+        profile: AgentProfile,
+        type: String,
+        payload: JSONObject,
+        requestId: String,
+        closed: CompletableDeferred<Unit>,
+    ): Boolean {
+        if (webSocket.send(envelope(type, payload, profile.deviceId, requestId))) return true
+        closed.complete(Unit)
+        return false
+    }
+
     private fun recordAgentLog(
         level: String,
         component: String,
@@ -400,6 +591,7 @@ class ConnectionService : Service() {
         private val BACKOFF_SECONDS = longArrayOf(1, 2, 4, 8, 16, 30, 60)
         private const val LOG_UPLOAD_INTERVAL_MILLIS = 5_000L
         private const val LOG_UPLOAD_THRESHOLD_BYTES = 64 * 1024
+        const val ACTION_TASK_STATE_CHANGED = "com.ahrc.agent.TASK_STATE_CHANGED"
 
         fun start(context: Context) {
             val intent = Intent(context, ConnectionService::class.java)

@@ -26,4 +26,4 @@ SDK 根目录下需要有同一 Build Tools 版本的 `aapt` 和 `apksigner`。`
 
 ## 为后续传输保留的抽象
 
-`ArtifactProvider` 提供按制品 ID 获取元数据和不超过 256 KiB 的内容分块迭代。P3-B 的 WSS 分块投递直接使用此抽象；迁移到对象存储预签名 URL 时无需修改任务协议。
+`ArtifactProvider` 提供按制品 ID 获取元数据和不超过 256 KiB 的内容分块迭代。后续 P3-C 的 WSS 分块投递直接使用此抽象；迁移到对象存储预签名 URL 时无需修改任务协议。

@@ -16,6 +16,7 @@ from .device_events import DeviceStateChanged, DeviceStateEvents
 from .errors import AUTH_FAILED, VALIDATION_FAILED, ProtocolError
 from .inventory import InventoryService, parse_inventory_report
 from .protocol import Envelope, PROTOCOL_VERSION, utc_iso
+from .tasking import TaskService
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,12 +34,14 @@ class ControlCore:
         inventory_service: InventoryService | None = None,
         configuration_service: ConfigurationService | None = None,
         agent_log_service: AgentLogService | None = None,
+        task_service: TaskService | None = None,
     ) -> None:
         self.database = database
         self.device_events = device_events or DeviceStateEvents()
         self.inventory_service = inventory_service or InventoryService(database)
         self.configuration_service = configuration_service or ConfigurationService(database)
         self.agent_log_service = agent_log_service or AgentLogService(database)
+        self.task_service = task_service or TaskService(database)
         self._seen_message_ids: set[str] = set()
         self._seen_message_order: list[str] = []
 
@@ -62,6 +65,7 @@ class ControlCore:
         )
         for device in affected_devices:
             self._publish_device_state(device["device_id"], device["status"], "offline", device["last_online_at"], "gateway_restarted")
+        await self.task_service.reconcile_after_gateway_restart()
 
     async def accept_hello(self, message: Envelope, remote_address: str | None) -> tuple[Session, Envelope]:
         if message.type != "agent.hello" or message.device_id is None:
@@ -182,6 +186,24 @@ class ControlCore:
                 stored.duplicates,
             )
             return self._ack(message, {"accepted": stored.accepted, "duplicates": stored.duplicates})
+        if message.type == "task.accepted":
+            execution = await self.task_service.record_accepted(session.device_id, message.request_id, message.payload)
+            await self.audit(
+                message.request_id, "device", "task.accepted", execution.execution_id, "accepted", {"task_id": execution.task_id}
+            )
+            return self._ack(message, {"task_id": execution.task_id, "execution_id": execution.execution_id})
+        if message.type == "task.progress":
+            execution = await self.task_service.record_progress(session.device_id, message.request_id, message.payload)
+            await self.audit(
+                message.request_id, "device", "task.progress", execution.execution_id, "accepted", {"status": execution.status}
+            )
+            return self._ack(message, {"task_id": execution.task_id, "execution_id": execution.execution_id, "status": execution.status})
+        if message.type == "task.completed":
+            execution = await self.task_service.record_completed(session.device_id, message.request_id, message.payload)
+            await self.audit(
+                message.request_id, "device", "task.completed", execution.execution_id, execution.status, {"task_id": execution.task_id}
+            )
+            return self._ack(message, {"task_id": execution.task_id, "execution_id": execution.execution_id, "status": execution.status})
         raise ProtocolError(VALIDATION_FAILED, f"message type {message.type} is not valid after hello in P1")
 
     async def disconnect(self, session: Session, reason: str) -> None:

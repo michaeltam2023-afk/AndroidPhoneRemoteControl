@@ -1,4 +1,4 @@
-# AHRC Android Agent（P0/P1 与 P2 基线）
+# AHRC Android Agent（P0/P1、P2 与 P3-B 基线）
 
 该工程面向 Android 9（API 28）及以上设备，首个实现切片覆盖：
 
@@ -11,6 +11,7 @@
 - 采集硬件、系统、网络、Agent 与安装应用清单，并在启动、PC 请求、配置变更和 24 小时周期时上报；
 - 校验、加密原子保存版本化配置，并返回成功或结构化失败回执。
 - 在加密持久队列中保存结构化运行日志，每 5 秒或累计 64 KiB 经 WSS 上报；控制端确认后删除，断线重传按事件 ID 去重。
+- 接收加密持久化、幂等的 `app.uninstall` 任务；仅通过 Android `PackageInstaller` 发起系统确认卸载，并以 `PackageManager` 核验包已不存在后上报结果。
 
 ## 构建
 
@@ -49,6 +50,10 @@ ahrc-console --advertise-host 192.168.1.20
 ```
 
 将控制端配对页生成的二维码 JSON 粘贴到 Agent 后请求配对。当前 P0 界面提供粘贴入口以先验证信任、注册、凭据交付和重连链路；CameraX/ML Kit 扫码和 AccessibilityService 自动化属于后续切片。
+
+## P3-B 卸载验证
+
+在控制台“任务”页选择在线设备，输入非 Agent 自身的测试应用包名并确认创建。手机会显示 Android 系统卸载确认界面；确认、取消和失败都会显示为独立任务结果。不得卸载 `com.ahrc.agent`，以免中断后续回传；也不要依赖 ADB 或 root 作为替代通道。
 
 ## 安全边界
 

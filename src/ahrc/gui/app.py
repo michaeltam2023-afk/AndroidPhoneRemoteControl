@@ -28,12 +28,15 @@ from ..logging_config import LoggingConfig, add_ui_log_sink, configure_logging, 
 from ..pairing import PairingService
 from ..provisioning import ProvisioningBroker
 from ..services import DeviceQueryService
+from ..task_events import TaskStateEvents
+from ..tasking import TaskService
 from .device_page import DevicePage
 from .agent_log_page import AgentLogPage
 from .artifact_page import ArtifactPage
 from .configuration_page import ConfigurationPage
 from .log_panel import LogPanel
 from .pairing_page import PairingPage
+from .task_page import TaskPage
 
 
 class MainWindow(QMainWindow):
@@ -50,6 +53,8 @@ class MainWindow(QMainWindow):
         configuration_service: ConfigurationService | None = None,
         agent_log_service: AgentLogService | None = None,
         artifact_service: ArtifactService | None = None,
+        task_service: TaskService | None = None,
+        task_events: TaskStateEvents | None = None,
     ) -> None:
         super().__init__()
         self._on_shutdown_requested = on_shutdown_requested
@@ -77,11 +82,19 @@ class MainWindow(QMainWindow):
             active_device_events,
         )
         self.artifact_page = ArtifactPage(artifact_service or ArtifactService(database, Path("data/artifacts")))
+        active_task_service = task_service or TaskService(database)
+        self.task_page = TaskPage(
+            DeviceQueryService(database),
+            active_task_service,
+            active_device_events,
+            task_events or active_task_service.events,
+        )
         tabs.addTab(self.device_page, "设备")
         tabs.addTab(self.pairing_page, "配对")
         tabs.addTab(self.configuration_page, "配置")
         tabs.addTab(self.agent_log_page, "设备日志")
         tabs.addTab(self.artifact_page, "APK 制品")
+        tabs.addTab(self.task_page, "任务")
         self.log_panel = LogPanel()
         self._ui_log_sink_id = add_ui_log_sink(logging_config, self.log_panel.write)
         splitter = QSplitter(Qt.Orientation.Vertical)
@@ -127,12 +140,15 @@ async def run(
     configuration_service = ConfigurationService(database)
     agent_log_service = AgentLogService(database)
     artifact_service = ArtifactService(database, database_path.parent / "artifacts")
-    control_core = ControlCore(database, device_events, inventory_service, configuration_service, agent_log_service)
+    task_events = TaskStateEvents()
+    task_service = TaskService(database, events=task_events)
+    control_core = ControlCore(database, device_events, inventory_service, configuration_service, agent_log_service, task_service)
     await control_core.reconcile_after_gateway_restart()
     gateway_stop = asyncio.Event()
-    gateway = WebSocketGateway(control_core, pairing_service, provisioning_broker)
+    gateway = WebSocketGateway(control_core, pairing_service, provisioning_broker, task_service)
     inventory_service.set_collection_sender(gateway.request_inventory)
     configuration_service.set_sender(gateway.send_configuration)
+    task_service.set_sender(gateway.dispatch_task)
     gateway_task = asyncio.create_task(
         gateway.serve(
             bind_host, port, _build_tls_context(certificate.server_certificate_path, certificate.server_private_key_path), gateway_stop
@@ -151,6 +167,8 @@ async def run(
         configuration_service=configuration_service,
         agent_log_service=agent_log_service,
         artifact_service=artifact_service,
+        task_service=task_service,
+        task_events=task_events,
     )
     window.show()
     await window.device_page.refresh()
@@ -158,6 +176,7 @@ async def run(
     await window.configuration_page.refresh()
     await window.agent_log_page.refresh()
     await window.artifact_page.refresh()
+    await window.task_page.refresh()
     try:
         await stopped.wait()
     finally:
