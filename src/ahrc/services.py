@@ -48,3 +48,12 @@ class DeviceQueryService:
         )
         logger.debug("device list queried: search={!r}, count={}", normalized, len(rows))
         return [DeviceListItem(**row) for row in rows]
+
+    async def get_device(self, device_id: str) -> DeviceListItem | None:
+        """Return one current device row for an event-driven UI update."""
+        row = await self.database.fetchone(
+            """SELECT device_id, name, brand, model, status, last_online_at, current_config_version
+               FROM devices WHERE device_id=?""",
+            (device_id,),
+        )
+        return DeviceListItem(**row) if row is not None else None

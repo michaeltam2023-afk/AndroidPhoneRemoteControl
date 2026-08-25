@@ -10,6 +10,7 @@ from uuid import uuid4
 from loguru import logger
 
 from .database import Database
+from .device_events import DeviceStateChanged, DeviceStateEvents
 from .errors import AUTH_FAILED, VALIDATION_FAILED, ProtocolError
 from .protocol import Envelope, PROTOCOL_VERSION, utc_iso
 
@@ -22,8 +23,9 @@ class Session:
 
 
 class ControlCore:
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, device_events: DeviceStateEvents | None = None) -> None:
         self.database = database
+        self.device_events = device_events or DeviceStateEvents()
         self._seen_message_ids: set[str] = set()
         self._seen_message_order: list[str] = []
 
@@ -31,6 +33,9 @@ class ControlCore:
         """Clear sessions that belonged to a previous gateway process."""
         logger.info("reconciling device sessions after gateway restart")
         now = utc_iso()
+        affected_devices = await self.database.fetchall(
+            "SELECT device_id, status, last_online_at FROM devices WHERE status IN ('online', 'busy', 'degraded')"
+        )
         await self.database.execute(
             """UPDATE device_sessions
                SET disconnected_at=?, disconnect_reason='gateway_restarted', updated_at=?
@@ -42,6 +47,8 @@ class ControlCore:
                WHERE status IN ('online', 'busy', 'degraded')""",
             (now,),
         )
+        for device in affected_devices:
+            self._publish_device_state(device["device_id"], device["status"], "offline", device["last_online_at"], "gateway_restarted")
 
     async def accept_hello(self, message: Envelope, remote_address: str | None) -> tuple[Session, Envelope]:
         if message.type != "agent.hello" or message.device_id is None:
@@ -66,6 +73,7 @@ class ControlCore:
             "UPDATE devices SET status='online', last_online_at=?, updated_at=? WHERE device_id=?",
             (now, now, session.device_id),
         )
+        self._publish_device_state(session.device_id, device["status"], "online", now, "session_connected")
         await self.audit(message.request_id, "device", "session.connect", session.device_id, "accepted", {"session_id": session.session_id})
         logger.info("device session authenticated: device_id={}, session_id={}, remote_address={}", session.device_id, session.session_id, remote_address)
         return session, self._ack(message, {"session_id": session.session_id})
@@ -90,6 +98,7 @@ class ControlCore:
                 "UPDATE devices SET status='online', last_online_at=?, updated_at=? WHERE device_id=?",
                 (now, now, session.device_id),
             )
+            self._publish_device_state(session.device_id, device["status"], "online", now, "heartbeat")
             return self._ack(message, {"server_time": now})
         if message.type == "inventory.report":
             await self.audit(message.request_id, "device", "inventory.report", session.device_id, "accepted", message.payload)
@@ -109,10 +118,13 @@ class ControlCore:
             (session.device_id, session.session_id),
         )
         if other_active_session is None:
+            device = await self.database.fetchone("SELECT status, last_online_at FROM devices WHERE device_id=?", (session.device_id,))
             await self.database.execute(
                 "UPDATE devices SET status='offline', updated_at=? WHERE device_id=? AND status != 'recovery_required'",
                 (now, session.device_id),
             )
+            if device is not None and device["status"] != "recovery_required":
+                self._publish_device_state(session.device_id, device["status"], "offline", device["last_online_at"], reason)
         logger.info("device session disconnected: device_id={}, session_id={}, reason={}", session.device_id, session.session_id, reason)
 
     async def audit(self, request_id: str, actor: str, action: str, target: str, result: str, details: dict[str, object]) -> None:
@@ -130,3 +142,8 @@ class ControlCore:
         import hashlib
 
         return hashlib.sha256(credential.encode("utf-8")).hexdigest()
+
+    def _publish_device_state(
+        self, device_id: str, previous_status: str | None, status: str, last_online_at: str | None, reason: str
+    ) -> None:
+        self.device_events.publish(DeviceStateChanged(device_id, previous_status, status, last_online_at, reason))

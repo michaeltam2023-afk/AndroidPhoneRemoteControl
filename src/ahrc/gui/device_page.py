@@ -5,18 +5,24 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 
-from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QTableView, QVBoxLayout, QWidget
 from qasync import asyncSlot
 from loguru import logger
 
 from ..services import DeviceQueryService
+from ..services import DeviceListItem
+from ..device_events import DeviceStateChanged, DeviceStateEvents
 from ..pairing import PairingService
 from .models import DeviceTableModel
 
 
 class DevicePage(QWidget):
-    def __init__(self, device_queries: DeviceQueryService, pairing_service: PairingService) -> None:
+    def __init__(
+        self,
+        device_queries: DeviceQueryService,
+        pairing_service: PairingService,
+        device_events: DeviceStateEvents | None = None,
+    ) -> None:
         super().__init__()
         self.device_queries = device_queries
         self.pairing_service = pairing_service
@@ -24,6 +30,7 @@ class DevicePage(QWidget):
         self._refresh_generation = 0
         self._refresh_in_flight = False
         self._confirmation_dialogs: set[QMessageBox] = set()
+        self._unsubscribe_device_events = (device_events or pairing_service.device_events).subscribe(self._on_device_state_changed)
 
         self.search = QLineEdit(placeholderText="按名称、设备 ID、品牌或型号搜索")
         self.refresh_button = QPushButton("刷新")
@@ -48,10 +55,31 @@ class DevicePage(QWidget):
         self.search.returnPressed.connect(self.refresh)
         self.refresh_button.clicked.connect(self.refresh)
         self.revoke_button.clicked.connect(self.revoke_selected)
-        self._refresh_timer = QTimer(self)
-        self._refresh_timer.setInterval(1_000)
-        self._refresh_timer.timeout.connect(self.refresh)
-        self._refresh_timer.start()
+        self.destroyed.connect(lambda: self._unsubscribe_device_events())
+
+    def _on_device_state_changed(self, event: DeviceStateChanged) -> None:
+        """Apply the changed device only; no periodic list polling is used."""
+        asyncio.create_task(self._apply_device_state(event))
+
+    async def _apply_device_state(self, event: DeviceStateChanged) -> None:
+        try:
+            item = await self.device_queries.get_device(event.device_id)
+            if item is not None and not self._matches_search(item):
+                item = None
+            self.model.update_device(item)
+            self.status_label.setText(f"{self.model.item_count} å°è®¾å¤‡")
+        except Exception as exc:
+            logger.exception("could not apply device state event: device_id={}", event.device_id)
+            self.status_label.setText(f"åŠ è½½å¤±è´¥ï¼š{exc}")
+
+    def _matches_search(self, item: DeviceListItem) -> bool:
+        search = self.search.text().strip().casefold()
+        if not search:
+            return True
+        return search in " ".join(
+            value.casefold()
+            for value in (item.device_id, item.name or "", item.brand or "", item.model or "")
+        )
 
     def revoke_selected(self) -> None:
         selected = self.table.selectionModel().selectedRows()

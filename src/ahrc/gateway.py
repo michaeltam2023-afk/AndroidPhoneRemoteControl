@@ -16,6 +16,7 @@ from websockets.exceptions import ConnectionClosed
 from .certificates import CertificateStore
 from .control import ControlCore, Session
 from .database import Database
+from .device_events import DeviceStateEvents
 from .errors import INTERNAL_ERROR, VALIDATION_FAILED, ProtocolError
 from .logging_config import configure_logging, load_logging_config
 from .pairing import PairingService
@@ -186,8 +187,9 @@ async def _run(args: argparse.Namespace) -> None:
     await database.initialize()
     certificate = await CertificateStore(args.certificate_dir, args.advertise_host).ensure()
     broker = ProvisioningBroker()
-    pairing_service = PairingService(database, broker)
-    control_core = ControlCore(database)
+    device_events = DeviceStateEvents()
+    pairing_service = PairingService(database, broker, device_events)
+    control_core = ControlCore(database, device_events)
     await control_core.reconcile_after_gateway_restart()
     try:
         await WebSocketGateway(control_core, pairing_service, broker).serve(args.host, args.port, _build_tls_context(certificate.server_certificate_path, certificate.server_private_key_path))

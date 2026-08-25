@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from ahrc.control import ControlCore
 from ahrc.database import Database
+from ahrc.device_events import DeviceStateEvents
 from ahrc.errors import AUTH_FAILED, ProtocolError
 from ahrc.pairing import PairingService
 from ahrc.provisioning import ProvisioningBroker
@@ -98,6 +99,34 @@ class PairingAndSessionTests(unittest.IsolatedAsyncioTestCase):
         row = await self.database.fetchone("SELECT status, last_online_at FROM devices WHERE device_id=?", (provisioned.device_id,))
         self.assertEqual(row["status"], "online")
         self.assertIsNotNone(row["last_online_at"])
+
+    async def test_device_state_changes_are_published_after_each_persisted_transition(self):
+        events = DeviceStateEvents()
+        observed = []
+        events.subscribe(observed.append)
+        pairing = PairingService(self.database, device_events=events)
+        offer = await pairing.create_offer("wss://192.0.2.4:8443", "a" * 64)
+        await pairing.submit_request(offer.pairing_id, offer.secret, "event-device-key", {"brand": "Xiaomi"}, [])
+        provisioned = await pairing.approve(offer.pairing_id)
+        core = ControlCore(self.database, events)
+        session, _ = await core.accept_hello(
+            message("agent.hello", provisioned.device_id, str(uuid4()), {"device_credential": provisioned.device_credential}), None
+        )
+        await core.receive(session, message("session.heartbeat", provisioned.device_id, str(uuid4())))
+        await core.disconnect(session, "closed")
+        await pairing.revoke_device(provisioned.device_id)
+
+        self.assertEqual(
+            [(event.previous_status, event.status, event.reason) for event in observed],
+            [
+                (None, "offline", "pairing_approved"),
+                ("offline", "online", "session_connected"),
+                ("online", "online", "heartbeat"),
+                ("online", "offline", "closed"),
+                ("offline", "recovery_required", "authorization_revoked"),
+            ],
+        )
+        self.assertTrue(all(event.device_id == provisioned.device_id for event in observed))
 
     async def test_closing_an_old_session_does_not_mark_a_new_session_offline(self):
         provisioned = await self._provision()

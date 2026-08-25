@@ -13,6 +13,7 @@ from uuid import uuid4
 from loguru import logger
 
 from .database import Database
+from .device_events import DeviceStateChanged, DeviceStateEvents
 from .errors import AUTH_FAILED, DEVICE_OFFLINE, VALIDATION_FAILED, ProtocolError
 from .protocol import utc_iso, utc_now
 
@@ -58,9 +59,15 @@ class PendingPairing:
 
 
 class PairingService:
-    def __init__(self, database: Database, credential_deliverer: CredentialDeliverer | None = None) -> None:
+    def __init__(
+        self,
+        database: Database,
+        credential_deliverer: CredentialDeliverer | None = None,
+        device_events: DeviceStateEvents | None = None,
+    ) -> None:
         self.database = database
         self.credential_deliverer = credential_deliverer
+        self.device_events = device_events or DeviceStateEvents()
 
     async def create_offer(self, control_plane_url: str, certificate_fingerprint: str) -> PairingOffer:
         if not control_plane_url.startswith("wss://"):
@@ -206,6 +213,13 @@ class PairingService:
             "approved",
             {"pairing_id": pairing_id},
         )
+        self._publish_device_state(
+            device_id,
+            existing["status"] if existing is not None else None,
+            "offline",
+            existing["last_online_at"] if existing is not None else None,
+            "pairing_recovered" if is_recovery else "pairing_approved",
+        )
         logger.info("pairing approved: pairing_id={}, device_id={}, recovery={}", pairing_id, device_id, is_recovery)
         return provisioned
 
@@ -248,14 +262,18 @@ class PairingService:
         credential and restores this device row instead of creating another.
         """
         now = utc_iso()
+        device = await self.database.fetchone("SELECT status, last_online_at FROM devices WHERE device_id=?", (device_id,))
+        if device is None:
+            raise ProtocolError(VALIDATION_FAILED, "device does not exist")
         changed = await self.database.execute(
             """UPDATE devices SET status='recovery_required', credential_hash=?, updated_at=?
                WHERE device_id=?""",
             (self._secret_hash(secrets.token_urlsafe(32)), now, device_id),
         )
-        if changed == 0:
+        if changed == 0:  # pragma: no cover - guarded by the lookup above
             raise ProtocolError(VALIDATION_FAILED, "device does not exist")
         await self._audit("local_operator", "device.revoke", device_id, "recovery_required", {})
+        self._publish_device_state(device_id, device["status"], "recovery_required", device["last_online_at"], "authorization_revoked")
         logger.info("device authorization revoked: device_id={}", device_id)
 
     async def reject(self, pairing_id: str) -> None:
@@ -286,3 +304,8 @@ class PairingService:
         from datetime import datetime
 
         return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    def _publish_device_state(
+        self, device_id: str, previous_status: str | None, status: str, last_online_at: str | None, reason: str
+    ) -> None:
+        self.device_events.publish(DeviceStateChanged(device_id, previous_status, status, last_online_at, reason))

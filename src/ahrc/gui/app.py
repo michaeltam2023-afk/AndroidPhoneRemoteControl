@@ -7,15 +7,18 @@ import asyncio
 import sys
 import tomllib
 from pathlib import Path
+from typing import Callable
 
 from loguru import logger
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QMainWindow, QSplitter, QTabWidget, QVBoxLayout, QWidget
 from qasync import QEventLoop
 
 from ..certificates import CertificateStore
 from ..control import ControlCore
 from ..database import Database
+from ..device_events import DeviceStateEvents
 from ..gateway import WebSocketGateway, _build_tls_context
 from ..logging_config import LoggingConfig, add_ui_log_sink, configure_logging, load_logging_config
 from ..pairing import PairingService
@@ -32,15 +35,20 @@ class MainWindow(QMainWindow):
         database: Database,
         logging_config: LoggingConfig,
         pairing_service: PairingService | None = None,
+        device_events: DeviceStateEvents | None = None,
         control_plane_url: str = "wss://127.0.0.1:8443",
         certificate_fingerprint: str = "",
+        on_shutdown_requested: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
+        self._on_shutdown_requested = on_shutdown_requested
+        self._shutdown_requested = False
         self.setWindowTitle("AHRC 控制台（M1）")
         self.resize(1200, 720)
         tabs = QTabWidget()
         active_pairing_service = pairing_service or PairingService(database)
-        self.device_page = DevicePage(DeviceQueryService(database), active_pairing_service)
+        active_device_events = device_events or active_pairing_service.device_events
+        self.device_page = DevicePage(DeviceQueryService(database), active_pairing_service, active_device_events)
         self.pairing_page = PairingPage(active_pairing_service, control_plane_url, certificate_fingerprint)
         tabs.addTab(self.device_page, "设备")
         tabs.addTab(self.pairing_page, "配对")
@@ -56,6 +64,19 @@ class MainWindow(QMainWindow):
         layout.addWidget(splitter)
         self.setCentralWidget(central)
 
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Let the async owner finish its cleanup before Qt exits its loop."""
+        if self._on_shutdown_requested is None:
+            super().closeEvent(event)
+            return
+        event.ignore()
+        if self._shutdown_requested:
+            return
+        self._shutdown_requested = True
+        self.hide()
+        logger.remove(self._ui_log_sink_id)
+        self._on_shutdown_requested()
+
 
 async def run(
     database_path: Path,
@@ -70,8 +91,9 @@ async def run(
     await database.initialize()
     certificate = await CertificateStore(certificate_dir, advertise_host).ensure()
     provisioning_broker = ProvisioningBroker()
-    pairing_service = PairingService(database, provisioning_broker)
-    control_core = ControlCore(database)
+    device_events = DeviceStateEvents()
+    pairing_service = PairingService(database, provisioning_broker, device_events)
+    control_core = ControlCore(database, device_events)
     await control_core.reconcile_after_gateway_restart()
     gateway_stop = asyncio.Event()
     gateway_task = asyncio.create_task(
@@ -79,12 +101,19 @@ async def run(
             bind_host, port, _build_tls_context(certificate.server_certificate_path, certificate.server_private_key_path), gateway_stop
         )
     )
-    window = MainWindow(database, logging_config, pairing_service, f"wss://{advertise_host}:{port}", certificate.server_fingerprint)
+    stopped = asyncio.Event()
+    window = MainWindow(
+        database,
+        logging_config,
+        pairing_service,
+        device_events,
+        f"wss://{advertise_host}:{port}",
+        certificate.server_fingerprint,
+        stopped.set,
+    )
     window.show()
     await window.device_page.refresh()
     await window.pairing_page.refresh_pending()
-    stopped = asyncio.Event()
-    QApplication.instance().aboutToQuit.connect(stopped.set)
     try:
         await stopped.wait()
     finally:
@@ -110,6 +139,9 @@ def main() -> None:
     configure_logging(logging_config)
     logger.info("logging configured: ui_level={}, file_level={}, file={}", logging_config.ui_level, logging_config.file_level, logging_config.file_path)
     application = QApplication(sys.argv)
+    # A normal last-window close would otherwise terminate qasync before the
+    # coroutine above can close the embedded gateway and database.
+    application.setQuitOnLastWindowClosed(False)
     loop = QEventLoop(application)
     asyncio.set_event_loop(loop)
     with loop:

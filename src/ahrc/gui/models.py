@@ -38,6 +38,18 @@ class DeviceTableModel(QAbstractTableModel):
     def item_at(self, row: int) -> DeviceListItem | None:
         return self._items[row] if 0 <= row < len(self._items) else None
 
+    @property
+    def item_count(self) -> int:
+        return len(self._items)
+
+    def update_device(self, item: DeviceListItem | None) -> None:
+        """Apply one device event without re-querying or resetting the list."""
+        incoming = [current for current in self._items if item is None or current.device_id != item.device_id]
+        if item is not None:
+            incoming.append(item)
+        incoming.sort(key=self._sort_key)
+        self.update_items(incoming)
+
     def update_items(self, items: Sequence[DeviceListItem]) -> None:
         """Apply inserts/removals/data changes without resetting the whole table."""
         incoming = list(items)
@@ -64,6 +76,11 @@ class DeviceTableModel(QAbstractTableModel):
         for row, item in enumerate(incoming):
             if item.device_id in changed_ids:
                 self.dataChanged.emit(self.index(row, 0), self.index(row, len(self.HEADERS) - 1))
+
+    @staticmethod
+    def _sort_key(item: DeviceListItem) -> tuple[int, str]:
+        status_order = {"online": 0, "busy": 1}
+        return status_order.get(item.status, 2), item.display_name.casefold()
 
 
 class PendingPairingTableModel(QAbstractTableModel):
