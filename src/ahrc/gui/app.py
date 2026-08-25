@@ -35,10 +35,10 @@ class MainWindow(QMainWindow):
         database: Database,
         logging_config: LoggingConfig,
         pairing_service: PairingService | None = None,
-        device_events: DeviceStateEvents | None = None,
         control_plane_url: str = "wss://127.0.0.1:8443",
         certificate_fingerprint: str = "",
         on_shutdown_requested: Callable[[], None] | None = None,
+        device_events: DeviceStateEvents | None = None,
     ) -> None:
         super().__init__()
         self._on_shutdown_requested = on_shutdown_requested
@@ -106,10 +106,10 @@ async def run(
         database,
         logging_config,
         pairing_service,
-        device_events,
-        f"wss://{advertise_host}:{port}",
-        certificate.server_fingerprint,
-        stopped.set,
+        control_plane_url=f"wss://{advertise_host}:{port}",
+        certificate_fingerprint=certificate.server_fingerprint,
+        on_shutdown_requested=stopped.set,
+        device_events=device_events,
     )
     window.show()
     await window.device_page.refresh()
