@@ -26,6 +26,8 @@ ACTIVE_STATUSES = frozenset({"dispatched", "accepted", "running", "awaiting_user
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "timed_out"})
 PACKAGE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
 ERROR_CODE_RE = re.compile(r"[A-Z][A-Z0-9_]{2,63}")
+ARCHIVE_METADATA_FIELDS = frozenset({"package_name", "version_name", "version_code", "certificate_sha256"})
+ARCHIVE_METADATA_MISMATCHES = ARCHIVE_METADATA_FIELDS | {"archive_parse"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,7 +141,7 @@ def parse_artifact_transfer_ack(payload: dict[str, Any]) -> tuple[str, str, str,
     return task_id, execution_id, artifact_id, sha256, size_bytes, received_at
 
 
-def parse_artifact_transfer_failed(payload: dict[str, Any]) -> tuple[str, str, str, str, str, str]:
+def parse_artifact_transfer_failed(payload: dict[str, Any]) -> tuple[str, str, str, str, str, str, dict[str, Any] | None]:
     """Validate a structured transfer error without accepting APK content."""
     task_id = _uuid(payload.get("task_id"), "artifact.transfer.failed task_id")
     execution_id = _uuid(payload.get("execution_id"), "artifact.transfer.failed execution_id")
@@ -151,7 +153,82 @@ def parse_artifact_transfer_failed(payload: dict[str, Any]) -> tuple[str, str, s
     if not isinstance(message, str) or not message.strip() or len(message) > 4_096:
         raise ProtocolError(VALIDATION_FAILED, "artifact.transfer.failed error_message is invalid")
     failed_at = parse_utc_timestamp(payload.get("failed_at"), "artifact.transfer.failed failed_at")
-    return task_id, execution_id, artifact_id, code, message.strip(), failed_at
+    metadata_verification = _parse_archive_metadata_verification(payload.get("metadata_verification"))
+    return task_id, execution_id, artifact_id, code, message.strip(), failed_at, metadata_verification
+
+
+def _parse_archive_metadata_verification(value: object) -> dict[str, Any] | None:
+    """Validate optional, non-sensitive diagnostics from Agent archive parsing."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"expected", "actual", "mismatches"}:
+        raise ProtocolError(VALIDATION_FAILED, "artifact.transfer.failed metadata_verification is invalid")
+    expected = value["expected"]
+    actual = value["actual"]
+    mismatches = value["mismatches"]
+    if not isinstance(expected, dict) or set(expected) != ARCHIVE_METADATA_FIELDS:
+        raise ProtocolError(VALIDATION_FAILED, "artifact.transfer.failed expected APK metadata is invalid")
+    if not isinstance(actual, dict) or not set(actual).issubset(ARCHIVE_METADATA_FIELDS):
+        raise ProtocolError(VALIDATION_FAILED, "artifact.transfer.failed actual APK metadata is invalid")
+    if not isinstance(mismatches, list) or not mismatches or len(mismatches) > len(ARCHIVE_METADATA_MISMATCHES):
+        raise ProtocolError(VALIDATION_FAILED, "artifact.transfer.failed metadata mismatches are invalid")
+    if any(not isinstance(item, str) or item not in ARCHIVE_METADATA_MISMATCHES for item in mismatches) or len(set(mismatches)) != len(mismatches):
+        raise ProtocolError(VALIDATION_FAILED, "artifact.transfer.failed metadata mismatches are invalid")
+
+    def package_name(metadata: dict[str, Any], key: str, required: bool) -> str | None:
+        item = metadata.get(key)
+        if item is None and not required:
+            return None
+        return _package_name(item)
+
+    def version_name(metadata: dict[str, Any], key: str, required: bool) -> str | None:
+        item = metadata.get(key)
+        if item is None and not required:
+            return None
+        if not isinstance(item, str) or not item.strip() or len(item) > 255:
+            raise ProtocolError(VALIDATION_FAILED, "artifact.transfer.failed APK version_name is invalid")
+        return item
+
+    def version_code(metadata: dict[str, Any], key: str, required: bool) -> int | None:
+        item = metadata.get(key)
+        if item is None and not required:
+            return None
+        if isinstance(item, bool) or not isinstance(item, int) or not 0 <= item <= 2**63 - 1:
+            raise ProtocolError(VALIDATION_FAILED, "artifact.transfer.failed APK version_code is invalid")
+        return item
+
+    def certificates(metadata: dict[str, Any], key: str, required: bool) -> str | list[str] | None:
+        item = metadata.get(key)
+        if item is None and not required:
+            return None
+        if required:
+            return _sha256(item, "artifact.transfer.failed expected certificate_sha256")
+        if not isinstance(item, list) or len(item) > 10:
+            raise ProtocolError(VALIDATION_FAILED, "artifact.transfer.failed actual certificate_sha256 is invalid")
+        values = [_sha256(entry, "artifact.transfer.failed actual certificate_sha256") for entry in item]
+        if len(values) != len(set(values)):
+            raise ProtocolError(VALIDATION_FAILED, "artifact.transfer.failed actual certificate_sha256 is invalid")
+        return values
+
+    return {
+        "expected": {
+            "package_name": package_name(expected, "package_name", True),
+            "version_name": version_name(expected, "version_name", True),
+            "version_code": version_code(expected, "version_code", True),
+            "certificate_sha256": certificates(expected, "certificate_sha256", True),
+        },
+        "actual": {
+            key: value
+            for key, value in (
+                ("package_name", package_name(actual, "package_name", False)),
+                ("version_name", version_name(actual, "version_name", False)),
+                ("version_code", version_code(actual, "version_code", False)),
+                ("certificate_sha256", certificates(actual, "certificate_sha256", False)),
+            )
+            if value is not None
+        },
+        "mismatches": mismatches,
+    }
 
 
 class TaskService:
@@ -312,11 +389,14 @@ class TaskService:
         return execution
 
     async def record_artifact_transfer_failed(self, device_id: str, request_id: str, payload: dict[str, Any]) -> TaskExecution:
-        task_id, execution_id, artifact_id, code, message, failed_at = parse_artifact_transfer_failed(payload)
+        task_id, execution_id, artifact_id, code, message, failed_at, metadata_verification = parse_artifact_transfer_failed(payload)
+        content = {"error_code": code, "error_message": message}
+        if metadata_verification is not None:
+            content["metadata_verification"] = metadata_verification
         execution = await self.database.transaction(
             lambda connection: self._record_artifact_transfer_event(
                 connection, device_id, request_id, task_id, execution_id, artifact_id, failed_at,
-                "artifact_transfer_failed", "WARNING", {"error_code": code, "error_message": message},
+                "artifact_transfer_failed", "WARNING", content,
             )
         )
         self.events.publish(TaskStateChanged(task_id, execution_id, execution.status, "artifact_transfer_failed"))
@@ -527,6 +607,14 @@ class TaskService:
         execution = self._require_execution(connection, device_id, request_id, task_id, execution_id)
         if execution.kind != TASK_KIND_APP_INSTALL or execution.parameters.get("artifact_id") != artifact_id:
             raise ProtocolError(VALIDATION_FAILED, "artifact transfer message does not match an install execution")
+        diagnostics = content.get("metadata_verification")
+        if diagnostics is not None:
+            expected = {
+                field: execution.parameters.get(field)
+                for field in ARCHIVE_METADATA_FIELDS
+            }
+            if diagnostics["expected"] != expected:
+                raise ProtocolError(VALIDATION_FAILED, "archive metadata diagnostics do not match the accepted install task")
         self._append_event(connection, execution_id, occurred_at, level, event_type, content)
         return execution
 

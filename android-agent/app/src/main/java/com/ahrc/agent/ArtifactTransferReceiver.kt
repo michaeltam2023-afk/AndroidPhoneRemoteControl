@@ -18,7 +18,13 @@ import java.security.MessageDigest
 sealed class ArtifactTransferOutcome {
     data class Started(val record: AgentTaskRecord) : ArtifactTransferOutcome()
     data class Verified(val record: AgentTaskRecord, val apkFile: File) : ArtifactTransferOutcome()
-    data class Failed(val record: AgentTaskRecord?, val artifactId: String?, val code: String, val message: String) : ArtifactTransferOutcome()
+    data class Failed(
+        val record: AgentTaskRecord?,
+        val artifactId: String?,
+        val code: String,
+        val message: String,
+        val metadataVerification: JSONObject? = null,
+    ) : ArtifactTransferOutcome()
     object Ignored : ArtifactTransferOutcome()
 }
 
@@ -113,9 +119,16 @@ class ArtifactTransferReceiver(context: Context, private val taskStore: AgentTas
                 state.partFile.delete()
                 return failure(state.record, state.record.artifactId, "ARTIFACT_TRANSFER_HASH_MISMATCH", "APK SHA-256 verification failed")
             }
-            if (!verifyArchive(state.record, state.partFile)) {
+            val archiveVerification = verifyArchive(state.record, state.partFile)
+            if (!archiveVerification.matches) {
                 state.partFile.delete()
-                return failure(state.record, state.record.artifactId, "ARTIFACT_TRANSFER_METADATA_MISMATCH", "APK package, version or signing certificate does not match the accepted task")
+                return failure(
+                    state.record,
+                    state.record.artifactId,
+                    "ARTIFACT_TRANSFER_METADATA_MISMATCH",
+                    archiveVerification.message,
+                    archiveVerification.details,
+                )
             }
             if (!state.partFile.renameTo(state.apkFile)) {
                 state.partFile.delete()
@@ -137,15 +150,59 @@ class ArtifactTransferReceiver(context: Context, private val taskStore: AgentTas
             record.certificateSha256 == payload.optString("certificate_sha256")
 
     @Suppress("DEPRECATION")
-    private fun verifyArchive(record: AgentTaskRecord, apkFile: File): Boolean {
-        val archive = appContext.packageManager.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES) ?: return false
-        if (archive.packageName != record.packageName || archive.versionName != record.versionName || archive.longVersionCode != record.versionCode) return false
-        val signers = archive.signingInfo?.apkContentsSigners ?: return false
-        val expectedCertificate = record.certificateSha256 ?: return false
-        return signers.any { signer ->
-            MessageDigest.getInstance("SHA-256").digest(signer.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 0xff) } == expectedCertificate
+    private fun verifyArchive(record: AgentTaskRecord, apkFile: File): ArchiveVerification {
+        val expected = JSONObject().apply {
+            put("package_name", record.packageName)
+            put("version_name", record.versionName)
+            put("version_code", record.versionCode)
+            put("certificate_sha256", record.certificateSha256)
         }
+        val archive = runCatching {
+            appContext.packageManager.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+        }.getOrNull()
+            ?: return ArchiveVerification(
+                matches = false,
+                message = "Android could not parse APK archive metadata",
+                details = JSONObject().apply {
+                    put("expected", expected)
+                    put("actual", JSONObject())
+                    put("mismatches", org.json.JSONArray().put("archive_parse"))
+                },
+            )
+        val certificateDigests = archive.signingInfo?.apkContentsSigners
+            ?.map { signer -> certificateDigest(signer.toByteArray()) }
+            ?.distinct()
+            ?.sorted()
+            .orEmpty()
+        val actual = JSONObject().apply {
+            put("package_name", archive.packageName)
+            put("version_name", archive.versionName)
+            put("version_code", archive.longVersionCode)
+            put("certificate_sha256", org.json.JSONArray(certificateDigests))
+        }
+        val mismatches = buildList {
+            if (archive.packageName != record.packageName) add("package_name")
+            if (archive.versionName != record.versionName) add("version_name")
+            if (archive.longVersionCode != record.versionCode) add("version_code")
+            if (record.certificateSha256 !in certificateDigests) add("certificate_sha256")
+        }
+        return ArchiveVerification(
+            matches = mismatches.isEmpty(),
+            message = if (mismatches.isEmpty()) {
+                "APK archive metadata verification succeeded"
+            } else {
+                "APK metadata does not match the accepted task: ${mismatches.joinToString(", ")}"
+            },
+            details = JSONObject().apply {
+                put("expected", expected)
+                put("actual", actual)
+                put("mismatches", org.json.JSONArray(mismatches))
+            },
+        )
     }
+
+    private fun certificateDigest(certificate: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(certificate).joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
     private fun abort(state: TransferState, code: String, message: String): ArtifactTransferOutcome {
         activeTransfers.remove(state.record.executionId)
@@ -154,8 +211,19 @@ class ArtifactTransferReceiver(context: Context, private val taskStore: AgentTas
         return failure(state.record, state.record.artifactId, code, message)
     }
 
-    private fun failure(record: AgentTaskRecord, artifactId: String?, code: String, message: String) =
-        ArtifactTransferOutcome.Failed(record, artifactId?.takeIf { it.isNotBlank() }, code, message)
+    private fun failure(
+        record: AgentTaskRecord,
+        artifactId: String?,
+        code: String,
+        message: String,
+        metadataVerification: JSONObject? = null,
+    ) = ArtifactTransferOutcome.Failed(record, artifactId?.takeIf { it.isNotBlank() }, code, message, metadataVerification)
+
+    private data class ArchiveVerification(
+        val matches: Boolean,
+        val message: String,
+        val details: JSONObject,
+    )
 
     private data class TransferState(
         val record: AgentTaskRecord,

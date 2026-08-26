@@ -333,6 +333,74 @@ class TaskingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(event["event_type"], "artifact_transfer_verified")
 
+    async def test_install_transfer_failure_persists_verified_archive_metadata_diagnostics(self):
+        device, session = await self._device("archive-diagnostics")
+        content = b"signed-apk-placeholder"
+        artifact = ArtifactRecord(
+            artifact_id=str(uuid4()),
+            artifact_type="apk",
+            sha256=hashlib.sha256(content).hexdigest(),
+            size_bytes=len(content),
+            relative_path="sha256/test.apk",
+            metadata=ApkMetadata("com.example.install", "2.3.4", 234, "d" * 64, "Example Install"),
+            status="ready",
+            created_at="2026-08-25T12:00:00Z",
+        )
+        self.tasks.set_artifact_provider(_MemoryArtifactProvider(artifact, content))
+        summary = await self.tasks.create_app_install([device.device_id], artifact.artifact_id)
+        execution = self.sent[-1]
+        await self.core.receive(
+            session,
+            envelope(
+                "task.accepted",
+                device.device_id,
+                execution.request_id,
+                {
+                    "task_id": summary.task_id,
+                    "execution_id": execution.execution_id,
+                    "idempotency_key": execution.idempotency_key,
+                    "accepted_at": "2026-08-25T12:01:00Z",
+                },
+            ),
+        )
+        await self.core.receive(
+            session,
+            envelope(
+                "artifact.transfer.failed",
+                device.device_id,
+                execution.request_id,
+                {
+                    "task_id": summary.task_id,
+                    "execution_id": execution.execution_id,
+                    "artifact_id": artifact.artifact_id,
+                    "error_code": "ARTIFACT_TRANSFER_METADATA_MISMATCH",
+                    "error_message": "APK metadata does not match the accepted task: certificate_sha256",
+                    "metadata_verification": {
+                        "expected": {
+                            "package_name": "com.example.install",
+                            "version_name": "2.3.4",
+                            "version_code": 234,
+                            "certificate_sha256": "d" * 64,
+                        },
+                        "actual": {
+                            "package_name": "com.example.install",
+                            "version_name": "2.3.4",
+                            "version_code": 234,
+                            "certificate_sha256": ["e" * 64],
+                        },
+                        "mismatches": ["certificate_sha256"],
+                    },
+                    "failed_at": "2026-08-25T12:01:05Z",
+                },
+            ),
+        )
+        event = await self.database.fetchone(
+            "SELECT content_json FROM task_events WHERE execution_id=? ORDER BY sequence DESC LIMIT 1", (execution.execution_id,)
+        )
+        details = json.loads(event["content_json"])["metadata_verification"]
+        self.assertEqual(details["actual"]["certificate_sha256"], ["e" * 64])
+        self.assertEqual(details["mismatches"], ["certificate_sha256"])
+
 
 async def _false():
     return False

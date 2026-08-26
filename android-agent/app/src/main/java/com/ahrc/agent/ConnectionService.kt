@@ -556,18 +556,35 @@ class ConnectionService : Service() {
                     recordAgentLog("WARNING", "artifact", "APK_TRANSFER_REJECTED", outcome.message, requestId)
                     return
                 }
-                sendArtifactTransferFailed(webSocket, profile, record, outcome.code, outcome.message, closed)
+                sendArtifactTransferFailed(
+                    webSocket,
+                    profile,
+                    record,
+                    outcome.code,
+                    outcome.message,
+                    outcome.metadataVerification,
+                    closed,
+                )
+                val result = JSONObject()
+                    .put("package_name", record.packageName)
+                    .put("artifact_id", outcome.artifactId)
+                    .put("transfer_error_code", outcome.code)
+                outcome.metadataVerification?.let { result.put("metadata_verification", it) }
                 val failed = taskStore.complete(
                     record.executionId,
                     "failed",
                     "ARTIFACT_TRANSFER_FAILED",
                     outcome.message,
-                    JSONObject().put("package_name", record.packageName).put("artifact_id", outcome.artifactId).put("transfer_error_code", outcome.code),
+                    result,
                 ) ?: return
                 sendTaskCompleted(webSocket, profile, failed, closed)
+                val logDetails = JSONObject()
+                    .put("task_id", record.taskId)
+                    .put("error_code", outcome.code)
+                outcome.metadataVerification?.let { logDetails.put("metadata_verification", it) }
                 recordAgentLog(
                     "WARNING", "artifact", "APK_TRANSFER_FAILED", outcome.message, requestId,
-                    JSONObject().put("task_id", record.taskId).put("error_code", outcome.code),
+                    logDetails,
                 )
             }
             ArtifactTransferOutcome.Ignored -> Unit
@@ -709,6 +726,7 @@ class ConnectionService : Service() {
         record: AgentTaskRecord,
         code: String,
         message: String,
+        metadataVerification: JSONObject?,
         closed: CompletableDeferred<Unit>,
     ): Boolean = sendTaskEnvelope(
         webSocket,
@@ -720,6 +738,7 @@ class ConnectionService : Service() {
             put("artifact_id", record.artifactId)
             put("error_code", code)
             put("error_message", message)
+            if (metadataVerification != null) put("metadata_verification", metadataVerification)
             put("failed_at", Instant.now().toString())
         },
         record.requestId,
