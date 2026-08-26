@@ -158,7 +158,13 @@ class ArtifactTransferReceiver(context: Context, private val taskStore: AgentTas
             put("certificate_sha256", record.certificateSha256)
         }
         val archive = runCatching {
-            appContext.packageManager.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+            // Some Android 10 vendor builds leave signingInfo empty for APK archives even
+            // when GET_SIGNING_CERTIFICATES is requested. Request the legacy field as a
+            // compatibility fallback, while still preferring the modern signing API.
+            appContext.packageManager.getPackageArchiveInfo(
+                apkFile.absolutePath,
+                PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES,
+            )
         }.getOrNull()
             ?: return ArchiveVerification(
                 matches = false,
@@ -169,11 +175,10 @@ class ArtifactTransferReceiver(context: Context, private val taskStore: AgentTas
                     put("mismatches", org.json.JSONArray().put("archive_parse"))
                 },
             )
-        val certificateDigests = archive.signingInfo?.apkContentsSigners
-            ?.map { signer -> certificateDigest(signer.toByteArray()) }
-            ?.distinct()
-            ?.sorted()
-            .orEmpty()
+        val certificateDigests = ApkCertificateDigests.resolve(
+            archive.signingInfo?.apkContentsSigners?.map { signer -> signer.toByteArray() }.orEmpty(),
+            archive.signatures?.map { signature -> signature.toByteArray() }.orEmpty(),
+        )
         val actual = JSONObject().apply {
             put("package_name", archive.packageName)
             put("version_name", archive.versionName)
@@ -200,9 +205,6 @@ class ArtifactTransferReceiver(context: Context, private val taskStore: AgentTas
             },
         )
     }
-
-    private fun certificateDigest(certificate: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(certificate).joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
     private fun abort(state: TransferState, code: String, message: String): ArtifactTransferOutcome {
         activeTransfers.remove(state.record.executionId)
@@ -243,4 +245,22 @@ class ArtifactTransferReceiver(context: Context, private val taskStore: AgentTas
         private const val MAX_CHUNK_BYTES = 180 * 1024
         private val TERMINAL_TASK_STATES = setOf("succeeded", "failed", "cancelled")
     }
+}
+
+/**
+ * Resolves APK signing certificate digests from PackageInfo's two API shapes.
+ *
+ * Android P introduced signingInfo, but some vendor PackageManager
+ * implementations do not populate it for package archives. On those devices,
+ * the deprecated signatures field remains the only available representation.
+ */
+internal object ApkCertificateDigests {
+    fun resolve(modernSigners: List<ByteArray>, legacySignatures: List<ByteArray>): List<String> =
+        (modernSigners.ifEmpty { legacySignatures })
+            .map(::sha256)
+            .distinct()
+            .sorted()
+
+    private fun sha256(certificate: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(certificate).joinToString("") { "%02x".format(it.toInt() and 0xff) }
 }
